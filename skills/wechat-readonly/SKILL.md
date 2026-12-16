@@ -11,6 +11,7 @@ Use the `wechat-readonly_reader` MCP server (`ServerName: "wechat-readonly_reade
 
 | Tool | Purpose |
 | :--- | :--- |
+| `wechat_list_accounts` | List all discovered local WeChat 4.x accounts & running PIDs to inspect active account or pin one account in multi-open setups. |
 | `wechat_list_sessions` | List recent DMs & groups (`chat_id`, name, unread count, last message). Supports `query`, `unread_only`, `groups_only`. |
 | `wechat_resolve_chat` | Fuzzy-match a remark, nickname, alias, or group name to exact `chat_id`. |
 | `wechat_get_messages` | Read messages from a chat (`period`: `today`, `yesterday`, `this_week`, `7d`, `24h`, `YYYY-MM-DD`; or `start_time`/`end_time`, `msg_type`, `limit`, `offset`, `transcribe_voice`). Parses text, quotes, links, received files (`file_path`), merged forwards (`forwarded_messages`), images (`image_md5`, `media_dat_path`), and cached/transcribed voice (`voice_text`). |

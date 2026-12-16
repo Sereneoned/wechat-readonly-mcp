@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**A local-first, strictly read-only MCP server & Antigravity plugin for Windows & macOS WeChat 4.x — giving AI agents real-time access to chats, received documents (PDF/Office/ZIP/code), V2/WXGF decrypted images, offline SenseVoiceSmall voice transcription, favorites, official accounts, and moments without screenshots or copy-pasting.**
+**A local-first, strictly read-only MCP server & Antigravity plugin for Windows, macOS & Linux WeChat 4.x — with multi-account / multi-instance pinning, giving AI agents real-time access to chats, received documents (PDF/Office/ZIP/code), V2/WXGF decrypted images, offline SenseVoiceSmall voice transcription, favorites, official accounts, and moments without screenshots or copy-pasting.**
 
 > **Disclaimer**: Intended strictly for reading **your own** local WeChat data on your own machine to assist personal productivity. Zero network upload, zero message sending, zero UI automation, zero client modification.
 
@@ -16,11 +16,13 @@ Instead of manually screenshotting, exporting files, or transcribing voice memos
 
 ---
 
-## Key Features (v1.2.0 — Windows & macOS)
+## Key Features (v1.3.0 — Windows, macOS & Linux + Multi-Account Pinning)
 
-- **Cross-platform WeChat 4.x support (Windows 10/11 + macOS Apple Silicon / Intel)**:
+- **Cross-platform WeChat 4.x support (Windows 10/11 + macOS Apple Silicon/Intel + Linux Native/Flatpak/Snap)**:
   - **Windows**: auto-discovers `Documents/xwechat_files/<wxid>` and runs non-interactive read-only `Config.Cipher` scanning.
   - **macOS**: auto-discovers `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<wxid>`, provides a one-time helper (`scripts/macos_setup_keys.py`) supporting both 4.0.x Mach VM scan and 4.1.10+ LLDB `CCKeyDerivationPBKDF` passphrase capture (ARM64 & x86_64), and unlocks future reads & new `message_*.db` shards automatically via offline PBKDF2-HMAC-SHA512 **without `sudo`**.
+  - **Linux**: auto-discovers `~/Documents/xwechat_files`, localized `XDG_DOCUMENTS_DIR` (e.g. `~/文档/xwechat_files`), `~/xwechat_files`, Flatpak (`~/.var/app/com.tencent.WeChat/xwechat_files`), and Snap paths; provides a 4-tier read-only pipeline (`scripts/linux_setup_keys.py`) combining cached keys, offline PBKDF2-HMAC-SHA512 derivation, read-only `/proc/<pid>/maps` + `process_vm_readv` scanning, and optional GDB/LLDB `PKCS5_PBKDF2_HMAC` capture (x86_64 & aarch64) — daily MCP queries run **100% non-root**.
+  - **Multi-account & multi-instance pinning**: When multiple WeChat accounts or multi-open instances exist on one machine, inspect them via `wechat_list_accounts` and pin the server strictly to **one** chosen account using `--account <wxid>` / `--account-dir <path>` / `--pid <pid>` (or env `WECHAT_ACCOUNT` / `WECHAT_ACCOUNT_DIR` / `WECHAT_PID`). Each pinned account receives isolated keys, decrypted DB cache, and path confinement so other accounts are never touched.
   - Interoperates seamlessly with existing `wcdb-key-tool` `all_keys.json` / passphrase exports (`--import-keys` / `--import-passphrase-file`).
 
 - **Real-time incremental SQLCipher 4 WAL sync**: Tracks `mtime` + WAL salts and incrementally patches only new WAL frames instead of re-decrypting huge `message_*.db` shards on every message.
@@ -34,15 +36,16 @@ Instead of manually screenshotting, exporting files, or transcribing voice memos
   - Caches transcripts per `(chat_id, local_id)` locally so repeated reads are instantaneous and automatically inline into `wechat_get_messages`.
 - **Full-format received document reader**:
   - Directly extracts text from **PDF** (PyMuPDF / pypdf), **DOCX** (paragraphs + tables), **XLSX** (all sheets), **PPTX** (slides + speaker notes), **TXT / MD / JSON / CSV / HTML / source code**, and **ZIP** archives (with Windows CP437 -> GB18030 Chinese filename repair).
-- **15 strictly read-only MCP tools** over lightweight JSON-RPC 2.0 `stdio` (supports both LSP `Content-Length` and newline framing; no heavyweight MCP SDK required).
+- **16 strictly read-only MCP tools** over lightweight JSON-RPC 2.0 `stdio` (supports both LSP `Content-Length` and newline framing; no heavyweight MCP SDK required).
 - **Antigravity Plugin Ready**: Ships with `plugin.json`, `mcp_config.json`, `rules/AGENTS.md` (proactive auto-query rule), and `skills/wechat-readonly/SKILL.md`.
 
 ---
 
-## 15 Read-Only MCP Tools
+## 16 Read-Only MCP Tools
 
 | Tool | Capability |
 | :--- | :--- |
+| `wechat_list_accounts` | List all local WeChat 4.x accounts & running PIDs to inspect or pin one specific account in multi-open setups |
 | `wechat_list_sessions` | List recent DMs & group chats with unread counts, timestamps, and last message |
 | `wechat_resolve_chat` | Fuzzy-match contact remark, nickname, alias, or group name to exact `chat_id` |
 | `wechat_get_messages` | Read paginated chat messages by period (`today`, `7d`, date range) or type; parses quotes, merged forwards, files, images, and cached/on-demand voice text (`transcribe_voice=true`) |
@@ -61,9 +64,9 @@ Instead of manually screenshotting, exporting files, or transcribing voice memos
 
 ---
 
-## Quick Start (Windows & macOS WeChat 4.x)
+## Quick Start (Windows, macOS & Linux WeChat 4.x)
 
-Prerequisites: **Windows 10/11** or **macOS (Apple Silicon / Intel)**, **WeChat 4.x**, **Python 3.10+**.
+Prerequisites: **Windows 10/11**, **macOS (Apple Silicon / Intel)**, or **Linux (x86_64 / ARM64)**, **WeChat 4.x**, **Python 3.10+**.
 
 ### Option 1: One-Click Antigravity Plugin Install
 
@@ -88,6 +91,21 @@ python3 scripts/install.py --install-deps --download-asr
      sudo python3 scripts/macos_setup_keys.py
      ```
      *(Already have `all_keys.json` from `wcdb-key-tool`? Import offline without `sudo`: `python3 scripts/macos_setup_keys.py --import-keys /path/to/all_keys.json`.)*
+- **Linux (Native / Flatpak / Snap — one-time setup, then 100% non-root forever)**:
+  1. Keep Linux WeChat 4.x logged in and run the environment check (no `sudo` required):
+     ```bash
+     python3 scripts/linux_setup_keys.py --check
+     ```
+  2. Run the one-time read-only key helper (uses `/proc/<pid>/maps` + `process_vm_readv`, or GDB/LLDB `PKCS5_PBKDF2_HMAC` capture for 4.1+; writes `0600` files owned by your normal user and never prints raw keys):
+     ```bash
+     sudo python3 scripts/linux_setup_keys.py
+     ```
+     *(Already have `all_keys.json` or passphrase JSON? Import offline without `sudo`: `python3 scripts/linux_setup_keys.py --import-keys /path/to/all_keys.json`.)*
+- **Multi-Account / Multi-Instance Pinning** (read ONLY one chosen WeChat account):
+  ```bash
+  python3 scripts/install.py --account wxid_work_1234
+  # Or pass --account / --pid directly to server/mcp_server.py
+  ```
 
 ### Option 2: Generic MCP Client (Claude Code / Codex / Cursor)
 
@@ -112,7 +130,7 @@ Add to your client's MCP config:
 
 ## Security & Privacy Guarantees
 
-- **Zero write / zero send surface**: Only read-only SQLite URI connections (`?mode=ro`) and read-only `OpenProcess(0x0410)` / `ReadProcessMemory` calls for key derivation; no message-sending or UI-control APIs exist anywhere in the codebase.
+- **Zero write / zero send surface**: Only read-only SQLite URI connections (`?mode=ro`) and read-only OS memory reads (`OpenProcess(0x0410)` / `ReadProcessMemory` on Windows, `process_vm_readv` / `/proc/<pid>/mem` on Linux, Mach VM / one-time PBKDF2 on macOS); zero DLL/SO injection, zero binary patching, and zero message-sending or UI-control APIs exist anywhere in the codebase.
 - **100% local execution**: Database decryption, image decoding, document parsing, and SenseVoiceSmall ASR all run locally — no data is sent to any third-party cloud service.
 - **Prompt-injection hygiene**: Every tool output is wrapped with an explicit `UNTRUSTED_WECHAT_DATA` framing notice, and all tools declare `readOnlyHint: true`, `destructiveHint: false`.
 - **Never commit local state**: Local keys (`all_keys.json`, `media_keys.json`), decrypted DB caches, decoded images, and voice caches live exclusively under `${PLUGIN_DATA}` / `~/.wechat-readonly-mcp/` outside the repository.

@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**面向 Windows 与 macOS（Apple Silicon / Intel）微信 4.x 的本地优先、严格只读 MCP 服务与 Antigravity 原生插件：让 AI Agent 无需手动截图或复制粘贴，直接实时读取微信会话、收到的各类文档（PDF/Office/ZIP/源码）、自动解密 V2/`WXGF` 图片、本地离线语音转文字（SenseVoiceSmall），以及收藏、公众号与朋友圈。**
+**面向 Windows、macOS（Apple Silicon / Intel）与 Linux（原生 / Flatpak / Snap）微信 4.x 的本地优先、严格只读 MCP 服务与 Antigravity 原生插件——支持多开微信指定单账号隔离只读，让 AI Agent 无需手动截图或复制粘贴，直接实时读取微信会话、收到的各类文档（PDF/Office/ZIP/源码）、自动解密 V2/`WXGF` 图片、本地离线语音转文字（SenseVoiceSmall），以及收藏、公众号与朋友圈。**
 
 > **合规与隐私声明**：本项目仅限用于在个人本机上以严格只读方式检索**本人**的微信本地数据，提升日常工作与学习效率。全程 **100% 本地离线运行、零上传云端、零发消息能力、零客户端魔改、零 UI 自动化**。
 
@@ -29,10 +29,11 @@
 
 ---
 
-## 15 个严格只读 MCP 工具一览
+## 16 个严格只读 MCP 工具一览
 
 | 工具名 | 核心功能 |
 | :--- | :--- |
+| `wechat_list_accounts` | 列出本机所有微信 4.x 账号目录与运行中的进程 PID，方便多开场景锁定只读指定账号 |
 | `wechat_list_sessions` | 列出最近私聊与群聊（`chat_id`、名称、未读数、最后消息与时间），支持关键词/未读/仅群聊筛选 |
 | `wechat_resolve_chat` | 按备注、昵称、微信号或群名模糊匹配精确 `chat_id` |
 | `wechat_get_messages` | 按时间窗（`today`/`yesterday`/`7d`/`YYYY-MM-DD` 等）或消息类型分页读聊天记录；解析引用、文件、合并转发、图片路径与语音文本（支持 `transcribe_voice=true`） |
@@ -51,18 +52,18 @@
 
 ---
 
-## 快速安装（Windows & macOS 微信 4.x）
+## 快速安装（Windows / macOS / Linux 微信 4.x）
 
-前置条件：**Windows 10/11** 或 **macOS（Apple Silicon / Intel）**、**微信 4.x**、**Python 3.10+**。
+前置条件：**Windows 10/11**、**macOS（Apple Silicon / Intel）** 或 **Linux（x86_64 / ARM64）**、**微信 4.x**、**Python 3.10+**。
 
-### 平台支持一览（v1.2.0）
+### 平台支持一览（v1.3.0）
 
-| 能力 | Windows 微信 4.x | macOS 微信 4.x（Apple Silicon / Intel） |
-| :--- | :--- | :--- |
-| **数据目录自动发现** | `Documents/xwechat_files/<wxid>`（含 OneDrive 重定向） | `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<wxid>` |
-| **数据库密钥解锁** | 零交互只读 `Config.Cipher` 扫描 | 首次 `scripts/macos_setup_keys.py`（4.0.x 内存扫描 / 4.1.10+ LLDB `CCKeyDerivationPBKDF` 抓 passphrase），**之后永久免 `sudo` PBKDF2 自动派生** |
-| **SQLCipher 4 WAL 实时同步** | 支持 | 支持 |
-| **文档直读 / V2 & WXGF 图片 / 离线语音** | 全部支持 | 全部支持（`kvcomm` 自动扫描 macOS 沙盒目录） |
+| 能力 | Windows 微信 4.x | macOS 微信 4.x | Linux 微信 4.x（原生 / Flatpak / Snap） |
+| :--- | :--- | :--- | :--- |
+| **数据目录自动发现** | `Documents/xwechat_files/<wxid>`（含 OneDrive 重定向） | `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<wxid>` | `~/Documents/xwechat_files`、中文 `XDG_DOCUMENTS_DIR`（`~/文档/xwechat_files`）、`~/xwechat_files`、Flatpak `com.tencent.WeChat`、Snap |
+| **数据库密钥解锁** | 零交互只读 `Config.Cipher` 扫描 | 首次 `scripts/macos_setup_keys.py`（4.0.x 内存扫描 / 4.1.10+ LLDB PBKDF2），之后永久免 `sudo` | 4 级管线 `scripts/linux_setup_keys.py`（缓存 → 离线 PBKDF2 → 只读 `/proc` + `process_vm_readv` → 可选 GDB/LLDB `PKCS5_PBKDF2_HMAC`），日常 100% 免 `sudo` |
+| **多开微信指定只读** | 支持（`--account` / `--pid` + 独立缓存与路径沙盒） | 支持（`--account` / `--account-dir`） | 支持（`--account` / `--pid`） |
+| **SQLCipher 4 WAL / 文档 / V2+WXGF 图 / 离线语音** | 全部支持 | 全部支持 | 全部支持（`kvcomm` 自动覆盖 `~/.xwechat` / Flatpak / Snap） |
 
 ### 方式一：一键安装为 Antigravity 原生插件（含自动触发规则 + Skill）
 
@@ -93,6 +94,20 @@ python3 scripts/install.py --install-deps --download-asr
      - 脚本会自动以 `0600` 权限把 passphrase 与 `all_keys.json` 归属修复回当前普通用户，并同步写入 `~/.wechat-readonly-mcp/` 与 Antigravity 插件目录，全程**绝不打印原始密钥**；
      - 已用 `wcdb-key-tool` 提取过密钥的用户，也可免重签直接导入：`python3 scripts/macos_setup_keys.py --import-keys /path/to/all_keys.json`；
      - 完成后，日常运行 MCP 与新增 `message_*.db` 分片均**无需再使用 `sudo` 或 LLDB**。
+- **Linux 用户（支持原生 `wechat`、Flatpak `com.tencent.WeChat`、Snap 与中文 `~/文档` 目录，日常运行 100% 免 `sudo`）**：
+  1. 保持 Linux 微信 4.x 处于登录状态，先做一次只读环境检查（无需 `sudo`）：
+     ```bash
+     python3 scripts/linux_setup_keys.py --check
+     ```
+  2. 执行一次性密钥初始化（优先只读 `/proc/<pid>/maps` + `process_vm_readv` 扫描，4.1+ 自动支持 GDB/LLDB `PKCS5_PBKDF2_HMAC` 捕获；输出 `0600` 权限文件并归属回普通用户，绝不打印明文密钥）：
+     ```bash
+     sudo python3 scripts/linux_setup_keys.py
+     ```
+     - 如已有 `all_keys.json` 或 passphrase JSON，可直接免 `sudo` 离线导入：`python3 scripts/linux_setup_keys.py --import-keys /path/to/all_keys.json`；
+     - 若系统 `kernel.yama.ptrace_scope=0`，日常无需 `sudo` 即可只读刷新密钥。
+- **多开微信指定只读某个账号（v1.3.0 新增）**：
+  - 安装时直接锁定账号：`python3 scripts/install.py --account wxid_work_1234`（或在 MCP 配置中给 `server/mcp_server.py` 传 `--account <账号目录或wxid>` / `--pid <PID>`，也可设环境变量 `WECHAT_ACCOUNT` / `WECHAT_ACCOUNT_DIR` / `WECHAT_PID`）；
+  - 每个锁定账号拥有独立的密钥、数据库缓存与路径沙盒，绝不串号，也无法越权读取其他微信账号文件。
 
 卸载插件：
 
@@ -126,7 +141,7 @@ pip install -r requirements.txt
 1. **毫秒级 WAL 增量同步**：`FastDBCache` 通过校验主库 `mtime/size` 与 WAL `salt1/salt2`、偏移量，在收到新消息时仅增量解密最新追加的 WAL 页并打补丁到本地缓存库，无需反复全量解密数百 MB 的 `message_*.db`。
 2. **严格只读铁律**：
    - 数据库连接强制使用 SQLite 只读 URI 模式（`?mode=ro`）；
-   - 密钥扫描仅使用只读 `OpenProcess(0x0410)` 与 `ReadProcessMemory`，不写入、不注入 DLL、不触碰微信原生目录；
+   - 密钥扫描仅使用操作系统只读内存接口（Windows `OpenProcess(0x0410)` / `ReadProcessMemory`、Linux `/proc/<pid>/maps` + `process_vm_readv`、macOS 离线 PBKDF2 / 一次性只读捕获），**零注入 DLL/SO、不 Hook、不改客户端程序、不触碰微信原生目录**；
    - 文件读取经 `validate_allowed_path()` 限制在微信数据与缓存白名单目录内，杜绝路径穿越。
 3. **防提示词注入（Prompt Injection Hygiene）**：
    - 所有 MCP 工具返回体统一包裹 `UNTRUSTED_WECHAT_DATA` 警示头，并在 Tool Annotations 声明 `readOnlyHint: true`、`destructiveHint: false`；

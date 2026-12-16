@@ -1,23 +1,23 @@
 # Architecture & Security Design
 
-`wechat-readonly-mcp` is a **100% local, strictly read-only** MCP server (`stdio` JSON-RPC 2.0) and Antigravity plugin for **Windows & macOS WeChat 4.x**.
+`wechat-readonly-mcp` is a **100% local, strictly read-only** MCP server (`stdio` JSON-RPC 2.0) and Antigravity plugin for **Windows, macOS & Linux WeChat 4.x** with multi-account isolation.
 
 ## System Dataflow
 
 ```mermaid
 flowchart LR
-    Agent["AI Agent\n(Antigravity / Claude Code / Codex / Cursor)"] -->|"JSON-RPC 2.0 stdio\n15 read-only tools"| MCP["server/mcp_server.py\nUNTRUSTED_WECHAT_DATA wrapper"]
-    MCP --> Store["server/wechat_store.py\nUnified Query Engine"]
+    Agent["AI Agent\n(Antigravity / Claude Code / Codex / Cursor)"] -->|"JSON-RPC 2.0 stdio\n16 read-only tools"| MCP["server/mcp_server.py\nUNTRUSTED_WECHAT_DATA wrapper"]
+    MCP --> Store["server/wechat_store.py\nUnified Query Engine + Account Pinning"]
 
     Store --> Cache["server/crypto_engine.py\nFastDBCache (mtime + WAL incremental patch)"]
     Cache -->|"Read-only copy & decrypt\nSQLite URI ?mode=ro"| DBs["WeChat 4.x db_storage/\nSQLCipher 4 DB + WAL"]
-    Cache -->|"Windows: Config.Cipher (read-only)\nmacOS: cached PBKDF2 / one-time LLDB"| Proc["WeChat 4.x Key Pipeline\n(0600 local cache, non-root MCP)"]
+    Cache -->|"Windows: Config.Cipher (read-only)\nmacOS: cached PBKDF2 / LLDB\nLinux: /proc + process_vm_readv / PBKDF2"| Proc["WeChat 4.x Key Pipeline\n(0600 local cache, non-root MCP)"]
 
     Store --> FileR["server/file_reader.py\nPDF/DOCX/XLSX/PPTX/ZIP/Code"]
     FileR -->|"Path root sandbox"| Files["msg/file/"]
 
     Store --> ImgDec["crypto_engine.py\nLegacy XOR / V1 / V2 kvcomm / WXGF->JPEG"]
-    ImgDec -->|"Offline key derivation"| KV["Windows %APPDATA%/Tencent/xwechat\nmacOS WeChat Sandbox kvcomm"]
+    ImgDec -->|"Offline key derivation"| KV["Windows %APPDATA%/Tencent/xwechat\nmacOS WeChat Sandbox / Linux ~/.xwechat kvcomm"]
     ImgDec -->|"PyAV / ffmpeg"| ImgOut["decoded_images/*.jpg"]
 
     Store --> Voice["server/voice_engine.py\nSILK v3 -> 16kHz PCM -> SenseVoiceSmall int8"]

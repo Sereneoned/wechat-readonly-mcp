@@ -18,10 +18,15 @@ import zstandard as zstd
 
 from crypto_engine import (
     FastDBCache,
+    _linux_read_ptrace_scope,
     decode_wechat_dat_image,
     default_state_dir,
+    discover_all_wechat_account_dirs,
     discover_wechat_account_dir,
     extract_all_db_keys,
+    infer_account_username,
+    list_running_wechat_pids,
+    load_linux_passphrase,
     load_macos_passphrase,
     strip_key_metadata,
 )
@@ -158,25 +163,62 @@ def parse_period_or_range(
     return _parse_one(start_time, False), _parse_one(end_time, True)
 
 
-class WeChatReadonlyStore:
-    """Read-only WeChat 4.x data access engine with file/media resolution."""
+def _safe_account_slug(name: str) -> str:
+    slug = re.sub(r"[^0-9A-Za-z._-]+", "_", (name or "").strip()).strip("._-")
+    return slug or "default"
 
-    def __init__(self, data_dir: Path | None = None, account_dir: str = "") -> None:
-        self.state_dir = data_dir or default_state_dir()
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+
+class WeChatReadonlyStore:
+    """Read-only WeChat 4.x data access engine with file/media resolution and multi-account pinning."""
+
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        account_dir: str = "",
+        account: str = "",
+        target_pid: int | None = None,
+    ) -> None:
+        self.base_state_dir = data_dir or default_state_dir()
+        self.base_state_dir.mkdir(parents=True, exist_ok=True)
+
+        configured_dir = (account_dir or os.environ.get("WECHAT_ACCOUNT_DIR", "")).strip()
+        selected_account = (account or os.environ.get("WECHAT_ACCOUNT", "")).strip()
+        pid_env = os.environ.get("WECHAT_PID", "").strip()
+        if target_pid is not None and target_pid > 0:
+            self.target_pid: int | None = int(target_pid)
+        elif pid_env.isdigit() and int(pid_env) > 0:
+            self.target_pid = int(pid_env)
+        else:
+            self.target_pid = None
+
+        self.pinned_account = selected_account
+        acct = discover_wechat_account_dir(configured_dir, account=selected_account)
+        if not acct:
+            if selected_account:
+                avail = [a["account_id"] for a in discover_all_wechat_account_dirs()]
+                raise RuntimeError(
+                    f"Requested WeChat account '{selected_account}' not found. "
+                    f"Available local accounts: {avail or '(none discovered)'}"
+                )
+            raise RuntimeError("Could not locate WeChat 4.x xwechat_files account directory")
+
+        self.account_dir = acct
+        if selected_account:
+            self.state_dir = self.base_state_dir / "accounts" / _safe_account_slug(acct.name)
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            self.state_dir = self.base_state_dir
+
         self.keys_path = self.state_dir / "all_keys.json"
         self.media_keys_path = self.state_dir / "media_keys.json"
         self.cache_dir = self.state_dir / "db_cache"
 
-        # Reuse keys from ~/.wechat-readonly-mcp if plugin data dir doesn't have them yet
-        fallback_keys = default_state_dir() / "all_keys.json"
-        if not self.keys_path.exists() and fallback_keys.exists():
-            self.keys_path.write_bytes(fallback_keys.read_bytes())
+        # Reuse default ~/.wechat-readonly-mcp/all_keys.json only for default (non-pinned) state dir
+        if not selected_account:
+            fallback_keys = default_state_dir() / "all_keys.json"
+            if not self.keys_path.exists() and fallback_keys.exists():
+                self.keys_path.write_bytes(fallback_keys.read_bytes())
 
-        acct = discover_wechat_account_dir(account_dir or os.environ.get("WECHAT_ACCOUNT_DIR", ""))
-        if not acct:
-            raise RuntimeError("Could not locate WeChat 4.x xwechat_files account directory")
-        self.account_dir = acct
         self.db_dir = str(acct / "db_storage")
         self.msg_dir = acct / "msg"
         self.file_dir = self.msg_dir / "file"
@@ -197,15 +239,15 @@ class WeChatReadonlyStore:
                     return loaded
             except Exception:
                 pass
-        # Auto-extract on first startup (Windows live scan, or macOS cached/PBKDF2 derivation)
+        # Auto-extract on first startup (Windows live scan, or macOS/Linux cached/PBKDF2/proc scan)
         try:
-            res = extract_all_db_keys(self.db_dir, self.keys_path)
+            res = extract_all_db_keys(self.db_dir, self.keys_path, target_pid=self.target_pid)
             return strip_key_metadata(res["keys"])
         except Exception:
             return {}
 
     def refresh_keys(self) -> dict[str, Any]:
-        res = extract_all_db_keys(self.db_dir, self.keys_path)
+        res = extract_all_db_keys(self.db_dir, self.keys_path, target_pid=self.target_pid)
         self.all_keys = strip_key_metadata(res["keys"])
         self.cache.update_keys(self.all_keys)
         self._contacts_cache = None
@@ -218,9 +260,7 @@ class WeChatReadonlyStore:
         }
 
     def _infer_self_username(self) -> str:
-        name = self.account_dir.name
-        m = re.fullmatch(r"(.+)_([0-9a-fA-F]{4,})", name)
-        return m.group(1) if m else name
+        return infer_account_username(self.account_dir.name)
 
     def allowed_file_roots(self) -> list[Path]:
         return [self.account_dir, self.cache_dir]
@@ -1106,6 +1146,7 @@ class WeChatReadonlyStore:
                 self.media_keys_path,
                 self_wxid=self._self_username,
                 account_dir=self.account_dir,
+                target_pid=self.target_pid,
             )
             dec["source_dat"] = str(t)
             dec["modified"] = datetime.fromtimestamp(t.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
@@ -1413,6 +1454,47 @@ class WeChatReadonlyStore:
             "top_senders": top_senders,
         }
 
+    def list_accounts(self) -> dict[str, Any]:
+        """List all discovered local WeChat 4.x accounts and indicate which one this server is pinned to."""
+        accounts = discover_all_wechat_account_dirs()
+        try:
+            active_resolved = str(self.account_dir.resolve(strict=False)).lower() if os.name == "nt" else str(self.account_dir.resolve(strict=False))
+        except OSError:
+            active_resolved = str(self.account_dir)
+        out_accounts: list[dict[str, Any]] = []
+        for item in accounts:
+            try:
+                p_res = str(Path(item["account_dir"]).resolve(strict=False))
+                if os.name == "nt":
+                    p_res = p_res.lower()
+            except OSError:
+                p_res = item["account_dir"]
+            out_accounts.append(
+                {
+                    "account_id": item["account_id"],
+                    "username": item["username"],
+                    "account_dir": item["account_dir"],
+                    "db_count": item["db_count"],
+                    "last_active": item["last_active"],
+                    "is_active": p_res == active_resolved,
+                }
+            )
+        return {
+            "active_account": self.account_dir.name,
+            "active_username": self._self_username,
+            "active_account_dir": str(self.account_dir),
+            "pinned_account": self.pinned_account,
+            "pinned_pid": self.target_pid,
+            "running_wechat_pids": list_running_wechat_pids(),
+            "count": len(out_accounts),
+            "accounts": out_accounts,
+            "multi_account_tip": (
+                "To read ONLY one specific WeChat account when running multiple WeChat instances, "
+                "pass `--account <account_id>` (or set env `WECHAT_ACCOUNT=<account_id>` / `WECHAT_ACCOUNT_DIR=<path>` "
+                "and optionally `WECHAT_PID=<pid>`)."
+            ),
+        }
+
     def status(self, refresh_keys: bool = False) -> dict[str, Any]:
         refresh_info = None
         if refresh_keys:
@@ -1420,11 +1502,18 @@ class WeChatReadonlyStore:
         file_count = sum(len(fs) for _, _, fs in os.walk(self.file_dir)) if self.file_dir.is_dir() else 0
         asr_info = self.voice_engine.is_ready()
         voice_db_ok = any(k.replace("\\", "/") == "message/media_0.db" for k in self.all_keys)
+        accounts = discover_all_wechat_account_dirs()
         status_out: dict[str, Any] = {
             "ok": bool(self.all_keys),
             "read_only": True,
             "platform": sys.platform,
+            "active_account": self.account_dir.name,
+            "active_username": self._self_username,
             "account_dir": str(self.account_dir),
+            "pinned_account": self.pinned_account,
+            "pinned_pid": self.target_pid,
+            "available_accounts_count": len(accounts),
+            "running_wechat_pids": list_running_wechat_pids(),
             "databases_unlocked": len(self.all_keys),
             "message_shards": len(self._msg_db_keys()),
             "received_files_on_disk": file_count,
@@ -1437,11 +1526,19 @@ class WeChatReadonlyStore:
         }
         if sys.platform == "darwin":
             status_out["macos_passphrase_cached"] = load_macos_passphrase(self.state_dir) is not None
+        elif sys.platform.startswith("linux"):
+            status_out["linux_passphrase_cached"] = load_linux_passphrase(self.state_dir) is not None
+            status_out["ptrace_scope"] = _linux_read_ptrace_scope()
         if not self.all_keys:
             if sys.platform == "darwin":
                 status_out["hint"] = (
                     "macOS WeChat 4.x keys not initialized yet. Run once in Terminal: "
                     "`sudo python3 scripts/macos_setup_keys.py` (or `--check` first)."
+                )
+            elif sys.platform.startswith("linux"):
+                status_out["hint"] = (
+                    "Linux WeChat 4.x keys not initialized yet. Run once in Terminal: "
+                    "`sudo python3 scripts/linux_setup_keys.py` (or `--check` first)."
                 )
             else:
                 status_out["hint"] = (

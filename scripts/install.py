@@ -72,12 +72,18 @@ def install(
     *,
     with_deps: bool = False,
     with_asr: bool = False,
+    account: str = "",
+    pid: int = 0,
     dry_run: bool = False,
 ) -> None:
     src = repo_root()
     print(f"Source repository : {src}")
     print(f"Target plugin dir : {target}")
     print(f"Python executable : {python_exe}")
+    if account:
+        print(f"Pinned account    : {account}")
+    if pid > 0:
+        print(f"Pinned PID        : {pid}")
 
     if with_deps:
         install_dependencies(python_exe, dry_run=dry_run)
@@ -101,16 +107,22 @@ def install(
         if sdir.is_dir():
             shutil.copytree(sdir, target / dname, ignore=_ignore_pycache, dirs_exist_ok=True)
 
+    mcp_args = [
+        "-u",
+        "${PLUGIN_ROOT}/server/mcp_server.py",
+        "--data-dir",
+        "${PLUGIN_DATA}",
+    ]
+    if account:
+        mcp_args.extend(["--account", account])
+    if pid > 0:
+        mcp_args.extend(["--pid", str(pid)])
+
     mcp_cfg = {
         "mcpServers": {
             "reader": {
                 "command": python_exe,
-                "args": [
-                    "-u",
-                    "${PLUGIN_ROOT}/server/mcp_server.py",
-                    "--data-dir",
-                    "${PLUGIN_DATA}",
-                ],
+                "args": mcp_args,
             }
         }
     }
@@ -127,10 +139,23 @@ def install(
         print(f"       sudo {python_exe} {target / 'scripts' / 'macos_setup_keys.py'}")
         print("  3. Restart Antigravity (or toggle 'WeChat Readonly' in Plugins Manager).")
         print("  4. Ask your agent directly: '看看微信最近有哪些未读消息或收到的文档'")
+    elif sys.platform.startswith("linux"):
+        print("  1. Keep native Linux WeChat 4.x (or Flatpak com.tencent.WeChat) logged in.")
+        print("  2. Run the one-time Linux key helper:")
+        print(f"       {python_exe} {target / 'scripts' / 'linux_setup_keys.py'} --check")
+        print(f"       sudo {python_exe} {target / 'scripts' / 'linux_setup_keys.py'}")
+        print("     (After one-time setup, daily MCP reads & new message shards run 100% non-root.)")
+        print("  3. Restart Antigravity (or toggle 'WeChat Readonly' in Plugins Manager).")
+        print("  4. Ask your agent directly: '看看微信最近有哪些未读消息或收到的文档'")
     else:
         print("  1. Keep WeChat 4.x logged in on Windows.")
         print("  2. Restart Antigravity (or toggle 'WeChat Readonly' in Plugins Manager).")
         print("  3. Ask your agent directly: '看看微信最近有哪些未读消息或收到的文档'")
+    generic_args = ["-u", str(target / "server" / "mcp_server.py")]
+    if account:
+        generic_args.extend(["--account", account])
+    if pid > 0:
+        generic_args.extend(["--pid", str(pid)])
     print("\nFor Claude Code / Codex / Cursor generic MCP config:")
     print(
         json.dumps(
@@ -138,7 +163,7 @@ def install(
                 "mcpServers": {
                     "wechat-readonly": {
                         "command": python_exe,
-                        "args": ["-u", str(target / "server" / "mcp_server.py")],
+                        "args": generic_args,
                     }
                 }
             },
@@ -181,6 +206,17 @@ def main() -> int:
         action="store_true",
         help="Download offline SenseVoiceSmall int8 model (~160 MB) for local voice transcription",
     )
+    parser.add_argument(
+        "--account",
+        default="",
+        help="Pin the MCP server strictly to one WeChat account ID / wxid (for multi-account setups)",
+    )
+    parser.add_argument(
+        "--pid",
+        type=int,
+        default=0,
+        help="Optional target WeChat PID for multi-instance setups",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print actions without modifying disk")
     parser.add_argument("--uninstall", action="store_true", help="Remove installed plugin directory")
     args = parser.parse_args()
@@ -194,6 +230,8 @@ def main() -> int:
             python_exe=args.python,
             with_deps=args.install_deps,
             with_asr=args.download_asr,
+            account=args.account.strip(),
+            pid=args.pid,
             dry_run=args.dry_run,
         )
     return 0

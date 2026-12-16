@@ -8,6 +8,7 @@ import io
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -224,16 +225,17 @@ class VoiceAndStoreTests(unittest.TestCase):
 
 
 class MCPProtocolTests(unittest.TestCase):
-    def test_initialize_and_15_readonly_tools(self) -> None:
+    def test_initialize_and_16_readonly_tools(self) -> None:
         srv = ms.WeChatMCPServer()
         init_resp = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init_resp["result"]["serverInfo"]["name"], "wechat-readonly")
-        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "1.2.0")
+        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "1.3.0")
 
         tools_resp = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tools = tools_resp["result"]["tools"]
-        self.assertEqual(len(tools), 15)
+        self.assertEqual(len(tools), 16)
         names = {t["name"] for t in tools}
+        self.assertIn("wechat_list_accounts", names)
         self.assertIn("wechat_get_image", names)
         self.assertIn("wechat_get_voice", names)
         self.assertIn("wechat_read_file", names)
@@ -372,6 +374,250 @@ class MacOSSupportTests(unittest.TestCase):
             self.assertIsNotNone(derived)
             self.assertEqual(derived[0], aes_key.decode("ascii"))
             self.assertEqual(derived[1], xor_k)
+
+
+class LinuxAndMultiAccountTests(unittest.TestCase):
+    def test_linux_xdg_flatpak_and_multi_account_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td)
+            # Localized Chinese XDG_DOCUMENTS_DIR + Flatpak WeChat account
+            cfg_dir = fake_home / ".config"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "user-dirs.dirs").write_text('XDG_DOCUMENTS_DIR="$HOME/文档"\n', encoding="utf-8")
+
+            acct_work = fake_home / "文档" / "xwechat_files" / "wxid_work_1111"
+            acct_personal = (
+                fake_home / ".var" / "app" / "com.tencent.WeChat" / "xwechat_files" / "wxid_personal_2222"
+            )
+            (acct_work / "db_storage" / "session").mkdir(parents=True)
+            (acct_personal / "db_storage" / "session").mkdir(parents=True)
+            (acct_work / "db_storage" / "session" / "session.db").write_bytes(b"\x00" * 64)
+            (acct_personal / "db_storage" / "session" / "session.db").write_bytes(b"\x00" * 64)
+            os.utime(acct_work / "db_storage" / "session" / "session.db", (1700000100, 1700000100))
+            os.utime(acct_personal / "db_storage" / "session" / "session.db", (1700000500, 1700000500))
+
+            with (
+                mock.patch.object(ce.sys, "platform", "linux"),
+                mock.patch.object(ce, "_effective_user_home", return_value=fake_home),
+                mock.patch.dict(os.environ, {"XDG_DOCUMENTS_DIR": ""}, clear=False),
+            ):
+                all_accts = ce.discover_all_wechat_account_dirs()
+                self.assertEqual(len(all_accts), 2)
+                self.assertEqual(all_accts[0]["account_id"], "wxid_personal_2222")
+                self.assertEqual(all_accts[1]["account_id"], "wxid_work_1111")
+
+                # Default picks newest
+                self.assertEqual(ce.discover_wechat_account_dir(), acct_personal)
+                # Explicit account pinning picks ONLY the requested account
+                self.assertEqual(ce.discover_wechat_account_dir(account="wxid_work"), acct_work)
+                self.assertEqual(ce.discover_wechat_account_dir(account="wxid_work_1111"), acct_work)
+                self.assertIsNone(ce.discover_wechat_account_dir(account="wxid_nonexistent"))
+
+    def test_multi_account_store_state_isolation_and_mcp_list_accounts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td)
+            xroot = fake_home / "Documents" / "xwechat_files"
+            acct1 = xroot / "wxid_alpha_aaaa"
+            acct2 = xroot / "wxid_beta_bbbb"
+            (acct1 / "db_storage" / "session").mkdir(parents=True)
+            (acct2 / "db_storage" / "session").mkdir(parents=True)
+            (acct1 / "db_storage" / "session" / "session.db").write_bytes(b"\x00" * 64)
+            (acct2 / "db_storage" / "session" / "session.db").write_bytes(b"\x00" * 64)
+            os.utime(acct1 / "db_storage" / "session" / "session.db", (1700000100, 1700000100))
+            os.utime(acct2 / "db_storage" / "session" / "session.db", (1700000500, 1700000500))
+            state_root = fake_home / "state"
+
+            with (
+                mock.patch.object(ce, "_candidate_xwechat_roots", return_value=[xroot]),
+                mock.patch.object(ws, "extract_all_db_keys", side_effect=RuntimeError("offline")),
+            ):
+                store_alpha = ws.WeChatReadonlyStore(data_dir=state_root, account="wxid_alpha")
+                store_beta = ws.WeChatReadonlyStore(data_dir=state_root, account="wxid_beta")
+                self.assertEqual(store_alpha.account_dir, acct1)
+                self.assertEqual(store_beta.account_dir, acct2)
+                self.assertNotEqual(store_alpha.state_dir, store_beta.state_dir)
+                self.assertTrue(str(store_alpha.state_dir).endswith("wxid_alpha_aaaa"))
+
+                # Path confinement prevents reading files from account B when pinned to account A
+                b_secret = acct2 / "secret.txt"
+                b_secret.write_text("beta only", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    fr.validate_allowed_path(b_secret, store_alpha.allowed_file_roots())
+
+                # MCP wechat_list_accounts works cleanly and marks active account
+                srv = ms.WeChatMCPServer(data_dir=state_root, account="wxid_alpha")
+                resp = srv.handle_request(
+                    {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "wechat_list_accounts", "arguments": {}}}
+                )
+                body = json.loads(resp["result"]["content"][0]["text"])
+                data = body["data"]
+                self.assertEqual(data["active_account"], "wxid_alpha_aaaa")
+                self.assertEqual(data["count"], 2)
+                active_flags = {a["account_id"]: a["is_active"] for a in data["accounts"]}
+                self.assertTrue(active_flags["wxid_alpha_aaaa"])
+                self.assertFalse(active_flags["wxid_beta_bbbb"])
+
+    def test_linux_proc_maps_and_gdb_passphrase_parser(self) -> None:
+        sample_maps = "\n".join(
+            [
+                "55f000000000-55f000004000 r--p 00000000 08:01 123 /opt/wechat/wechat",
+                "55f000004000-55f000100000 rw-p 00004000 08:01 123 [heap]",
+                "7f0000000000-7f0000200000 r--p 00000000 08:01 456 /usr/share/fonts/noto.ttf",
+                "7f0000200000-7f0000300000 rw-p 00000000 00:00 0",
+                "7f0000300000-7f0000301000 rw-s 00000000 00:05 789 /dev/shm/foo",
+                "7fff00000000-7fff00002000 r-xp 00000000 00:00 0 [vdso]",
+            ]
+        )
+        regions = ce._parse_proc_maps(sample_maps)
+        paths = [r[3] for r in regions]
+        self.assertEqual(len(regions), 3)
+        self.assertIn("/opt/wechat/wechat", paths)
+        self.assertIn("[heap]", paths)
+        self.assertIn("", paths)
+        self.assertNotIn("/usr/share/fonts/noto.ttf", paths)
+        self.assertNotIn("[vdso]", paths)
+
+        gdb_out = (
+            "0x7f1234560000:\t0x0a\t0x0b\t0x0c\t0x0d\t0x0e\t0x0f\t0x10\t0x11\n"
+            "0x7f1234560008:\t0x12\t0x13\t0x14\t0x15\t0x16\t0x17\t0x18\t0x19\n"
+            "0x7f1234560010:\t0x1a\t0x1b\t0x1c\t0x1d\t0x1e\t0x1f\t0x20\t0x21\n"
+            "0x7f1234560018:\t0x22\t0x23\t0x24\t0x25\t0x26\t0x27\t0x28\t0x29\n"
+        )
+        parsed = ce.parse_gdb_passphrase(gdb_out)
+        self.assertEqual(
+            parsed,
+            "0a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526272829",
+        )
+
+    def test_linux_pbkdf2_passphrase_derivation_and_new_shard_unlock(self) -> None:
+        passphrase_bytes = bytes(range(20, 52))
+        passphrase_hex = passphrase_bytes.hex()
+        salt1 = b"lin-salt-0123456"
+        key1 = hashlib.pbkdf2_hmac("sha512", passphrase_bytes, salt1, 256000, dklen=ce.KEY_SZ)
+        page1 = _make_encrypted_sqlcipher4_page1(key1, salt1, b"linux-sqlite-payload")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_dir = root / "db_storage"
+            (db_dir / "session").mkdir(parents=True)
+            (db_dir / "session" / "session.db").write_bytes(page1)
+            keys_out = root / "state" / "all_keys.json"
+
+            res1 = ce.extract_linux_db_keys(str(db_dir), keys_out, passphrase_hex=passphrase_hex)
+            self.assertEqual(res1["source"], "pbkdf2_passphrase")
+            self.assertEqual(res1["matched"], 1)
+            self.assertEqual(res1["keys"]["session/session.db"]["enc_key"], key1.hex())
+
+            res2 = ce.extract_linux_db_keys(str(db_dir), keys_out)
+            self.assertEqual(res2["source"], "cached_keys")
+
+            # Add new message shard -> unlocks offline automatically via saved linux_passphrase.json!
+            salt2 = b"lin-salt-7890abc"
+            key2 = hashlib.pbkdf2_hmac("sha512", passphrase_bytes, salt2, 256000, dklen=ce.KEY_SZ)
+            (db_dir / "message").mkdir(parents=True)
+            (db_dir / "message" / "message_0.db").write_bytes(
+                _make_encrypted_sqlcipher4_page1(key2, salt2, b"linux-shard-0")
+            )
+            res3 = ce.extract_linux_db_keys(str(db_dir), keys_out)
+            self.assertEqual(res3["source"], "pbkdf2_passphrase")
+            self.assertEqual(res3["matched"], 2)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Live /proc + process_vm_readv scan runs on Linux")
+    def test_linux_live_proc_memory_scan_both_strategies(self) -> None:
+        # Strategy 1: x'<64hex><32salt>' literal in live Linux child process memory
+        key_lit = bytes(range(30, 62))
+        salt_lit = b"live-lit-salt-01"
+        page_lit = _make_encrypted_sqlcipher4_page1(key_lit, salt_lit, b"live-lit-db")
+
+        # Strategy 2: raw 32-byte key adjacent to 16-byte salt in child heap
+        key_raw = bytes(range(70, 102))
+        salt_raw = b"live-raw-salt-02"
+        page_raw = _make_encrypted_sqlcipher4_page1(key_raw, salt_raw, b"live-raw-db")
+
+        child_code = (
+            "import sys, time\n"
+            f"lit = b\"PRAGMA key = \\\"x'{key_lit.hex()}{salt_lit.hex()}'\\\";\"\n"
+            f"raw_struct = bytes.fromhex('{key_raw.hex()}') + b'\\x00'*16 + bytes.fromhex('{salt_raw.hex()}')\n"
+            "print('READY', flush=True)\n"
+            "time.sleep(15)\n"
+            "print(len(lit), len(raw_struct))\n"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            db_dir = Path(td) / "db_storage"
+            (db_dir / "session").mkdir(parents=True)
+            (db_dir / "contact").mkdir(parents=True)
+            (db_dir / "session" / "session.db").write_bytes(page_lit)
+            (db_dir / "contact" / "contact.db").write_bytes(page_raw)
+            db_files, salt_to_dbs = ce.collect_db_files(str(db_dir))
+
+            proc = subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None
+                ready = proc.stdout.readline().strip()
+                self.assertEqual(ready, "READY")
+                found = ce.scan_linux_memory_keys(db_files, salt_to_dbs, pids_override=[proc.pid])
+                self.assertEqual(found.get(salt_lit.hex()), key_lit.hex())
+                self.assertEqual(found.get(salt_raw.hex()), key_raw.hex())
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX 0600 & Linux setup CLI test runs on Linux")
+    def test_linux_setup_keys_cli_import_and_0600_permissions(self) -> None:
+        passphrase_bytes = bytes(range(40, 72))
+        salt = b"cli-lin-salt-001"
+        enc_key = hashlib.pbkdf2_hmac("sha512", passphrase_bytes, salt, 256000, dklen=ce.KEY_SZ)
+        page1 = _make_encrypted_sqlcipher4_page1(enc_key, salt, b"cli-linux-db")
+
+        script = Path(__file__).resolve().parent.parent / "scripts" / "linux_setup_keys.py"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acct = root / "xwechat_files" / "wxid_cli_abcd"
+            (acct / "db_storage" / "session").mkdir(parents=True)
+            (acct / "db_storage" / "session" / "session.db").write_bytes(page1)
+            ph_file = root / "in_passphrase.json"
+            ph_file.write_text(json.dumps({"passphrase": passphrase_bytes.hex()}), encoding="utf-8")
+            state_dir = root / "state"
+
+            r = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--account-dir",
+                    str(acct),
+                    "--state-dir",
+                    str(state_dir),
+                    "--import-passphrase-file",
+                    str(ph_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r.returncode, 0, msg=r.stderr + r.stdout)
+            # Never print raw keys or passphrase!
+            self.assertNotIn(passphrase_bytes.hex(), r.stdout + r.stderr)
+            self.assertNotIn(enc_key.hex(), r.stdout + r.stderr)
+
+            keys_file = state_dir / "all_keys.json"
+            saved_ph = state_dir / "linux_passphrase.json"
+            self.assertTrue(keys_file.is_file())
+            self.assertTrue(saved_ph.is_file())
+            self.assertEqual(keys_file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(saved_ph.stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":
