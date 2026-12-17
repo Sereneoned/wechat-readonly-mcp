@@ -780,6 +780,25 @@ def parse_lldb_passphrase(lldb_output: str) -> str | None:
     return None
 
 
+def parse_lldb_passphrase_all(lldb_output: str) -> list[str]:
+    """Parse every complete 32-byte candidate from lldb memory-read output.
+
+    ``parse_lldb_passphrase`` only ever returns the first candidate. During a
+    single WeChat login ``CCKeyDerivationPBKDF`` can be called several times
+    with a 32-byte password and only one of those calls derives the database
+    passphrase, so capture sessions should keep every hit and let the caller
+    verify each one. Returns 32-byte hex strings in capture order; a trailing
+    partial candidate is ignored until more bytes arrive.
+    """
+    hex_bytes: list[str] = []
+    for line in (lldb_output or "").splitlines():
+        m = re.match(r"\s*0x[0-9a-fA-F]+:\s+((?:0x[0-9a-fA-F]{2}\s*)+)$", line)
+        if m:
+            hex_bytes.extend(re.findall(r"0x([0-9a-fA-F]{2})", m.group(1)))
+    whole = (len(hex_bytes) // KEY_SZ) * KEY_SZ
+    return ["".join(hex_bytes[i:i + KEY_SZ]).lower() for i in range(0, whole, KEY_SZ)]
+
+
 def check_macos_environment(app_path: str = MACOS_DEFAULT_APP_PATH, state_dir: Path | None = None) -> dict[str, Any]:
     """Inspect macOS prerequisites without modifying files or printing secrets."""
     acct = discover_wechat_account_dir(os.environ.get("WECHAT_ACCOUNT_DIR", ""))
@@ -934,8 +953,18 @@ def scan_macos_memory_raw_keys(
     return key_map
 
 
-def capture_macos_passphrase_lldb(timeout: int = 180) -> str:
-    """Attach LLDB to macOS WeChat on CCKeyDerivationPBKDF to capture 32-byte SQLCipher 4 passphrase (4.1.10+)."""
+def capture_macos_passphrase_lldb(timeout: int = 180, verify=None) -> str:
+    """Attach LLDB to macOS WeChat on CCKeyDerivationPBKDF to capture 32-byte SQLCipher 4 passphrase (4.1.10+).
+
+    A single WeChat login can invoke ``CCKeyDerivationPBKDF`` several times
+    with a 32-byte password, and only one of those calls derives the database
+    passphrase (the others derive session/media keys). The breakpoint therefore
+    no longer detaches on the first hit: tracing continues for the whole
+    window and every captured candidate is offered to ``verify`` (a callable
+    ``candidate_hex -> bool``). The first candidate accepted by ``verify`` is
+    returned and tracing stops early. Without ``verify``, the first candidate
+    is returned immediately (legacy behavior).
+    """
     if sys.platform != "darwin":
         raise RuntimeError("LLDB passphrase capture requires macOS")
     if not shutil.which("lldb"):
@@ -954,8 +983,7 @@ def capture_macos_passphrase_lldb(timeout: int = 180) -> str:
         f"breakpoint set -n CCKeyDerivationPBKDF -c '${len_reg} == 32'\n"
         "breakpoint command add 1\n"
         f"memory read --size 1 --count 32 --format x ${pw_reg}\n"
-        "detach\n"
-        "quit\n"
+        "continue\n"
         "DONE\n"
         "process continue\n"
     )
@@ -970,9 +998,12 @@ def capture_macos_passphrase_lldb(timeout: int = 180) -> str:
         text=True,
     )
     buf = ""
+    checked = 0
+    result: str | None = None
+    candidates_seen = 0
     deadline = time.time() + max(10, int(timeout))
     try:
-        while time.time() < deadline:
+        while result is None and time.time() < deadline:
             if proc.stdout is None:
                 break
             r, _, _ = select.select([proc.stdout], [], [], 2.0)
@@ -983,7 +1014,13 @@ def capture_macos_passphrase_lldb(timeout: int = 180) -> str:
                         break
                     continue
                 buf += line
-                if parse_lldb_passphrase(buf):
+            candidates = parse_lldb_passphrase_all(buf)
+            candidates_seen = len(candidates)
+            while checked < len(candidates):
+                ph = candidates[checked]
+                checked += 1
+                if verify is None or verify(ph):
+                    result = ph
                     break
     finally:
         try:
@@ -999,9 +1036,14 @@ def capture_macos_passphrase_lldb(timeout: int = 180) -> str:
         except OSError:
             pass
 
-    ph = parse_lldb_passphrase(buf)
-    if ph:
-        return ph
+    if result:
+        return result
+    if candidates_seen:
+        raise RuntimeError(
+            f"Captured {candidates_seen} CCKeyDerivationPBKDF candidate(s) during the window, "
+            "but none verified against any local WeChat 4.x database. "
+            "Confirm WeChat was ad-hoc re-signed, restarted, and that you signed out & signed back in during capture."
+        )
     raise RuntimeError(
         "Timed out waiting for CCKeyDerivationPBKDF breakpoint. "
         "Confirm WeChat was ad-hoc re-signed, restarted, and that you signed out & signed back in during capture."
@@ -1083,7 +1125,10 @@ def extract_macos_db_keys(
     if sys.platform == "darwin" and allow_interactive_lldb:
         if not is_root:
             raise PermissionError("LLDB capture on macOS requires sudo. Run: sudo python3 scripts/macos_setup_keys.py")
-        captured = capture_macos_passphrase_lldb(timeout=timeout)
+        captured = capture_macos_passphrase_lldb(
+            timeout=timeout,
+            verify=lambda ph: bool(derive_keys_from_passphrase(ph, db_files, salt_to_dbs)),
+        )
         save_macos_passphrase(captured, state_dir)
         key_map = derive_keys_from_passphrase(captured, db_files, salt_to_dbs)
         if not key_map:
