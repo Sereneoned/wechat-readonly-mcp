@@ -13,6 +13,8 @@ import urllib.request
 from pathlib import Path
 
 PLUGIN_DIR_NAME = "wechat-readonly"
+COPY_FILES = ("plugin.json", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md")
+COPY_DIRS = ("assets", "rules", "skills", "server", "scripts")
 SENSEVOICE_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
     "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
@@ -66,6 +68,26 @@ def download_asr_model(asr_root: Path, dry_run: bool = False) -> None:
             archive.unlink()
 
 
+_PS_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+_PS_SPECIAL_CHARS = set(" \t'\"()&$;`,#@{}[]|<>~!\u2018\u2019\u201a\u201b")
+
+
+def _format_powershell_cmd(argv: list[str]) -> str:
+    """Format a command line safely for Windows PowerShell even with spaces, commas, or curly quotes."""
+    parts: list[str] = []
+    for arg in argv:
+        if any(ch in _PS_SPECIAL_CHARS for ch in arg):
+            escaped = arg
+            for q in _PS_SINGLE_QUOTES:
+                escaped = escaped.replace(q, q + q)
+            parts.append(f"'{escaped}'")
+        else:
+            parts.append(arg)
+    if parts and parts[0].startswith("'"):
+        return "& " + " ".join(parts)
+    return " ".join(parts)
+
+
 def install(
     target: Path,
     python_exe: str,
@@ -92,17 +114,18 @@ def install(
         download_asr_model(default_asr_dir(), dry_run=dry_run)
 
     if dry_run:
-        print("[dry-run] Would copy plugin.json, assets/, rules/, skills/, server/, README.md, LICENSE")
+        items = ", ".join([*COPY_FILES, *(f"{d}/" for d in COPY_DIRS)])
+        print(f"[dry-run] Would copy {items}")
         print("[dry-run] Would write mcp_config.json with current Python path")
         return
 
     target.mkdir(parents=True, exist_ok=True)
-    for fname in ("plugin.json", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"):
+    for fname in COPY_FILES:
         fp = src / fname
         if fp.is_file():
             shutil.copy2(fp, target / fname)
 
-    for dname in ("assets", "rules", "skills", "server", "scripts"):
+    for dname in COPY_DIRS:
         sdir = src / dname
         if sdir.is_dir():
             shutil.copytree(sdir, target / dname, ignore=_ignore_pycache, dirs_exist_ok=True)
@@ -148,9 +171,20 @@ def install(
         print("  3. Restart Antigravity (or toggle 'WeChat Readonly' in Plugins Manager).")
         print("  4. Ask your agent directly: '看看微信最近有哪些未读消息或收到的文档'")
     else:
+        win_helper = str(target / "scripts" / "windows_setup_keys.py")
+        extra_flags: list[str] = []
+        if account:
+            extra_flags.extend(["--account", account])
+        if pid > 0:
+            extra_flags.extend(["--pid", str(pid)])
+        cmd_check = _format_powershell_cmd([python_exe, win_helper, "--check", *extra_flags])
+        cmd_run = _format_powershell_cmd([python_exe, win_helper, *extra_flags])
         print("  1. Keep WeChat 4.x logged in on Windows.")
-        print("  2. Restart Antigravity (or toggle 'WeChat Readonly' in Plugins Manager).")
-        print("  3. Ask your agent directly: '看看微信最近有哪些未读消息或收到的文档'")
+        print("  2. (Recommended) Verify paths/permissions and pre-warm read-only DB keys once:")
+        print(f"       {cmd_check}")
+        print(f"       {cmd_run}")
+        print("  3. Restart Antigravity (or toggle 'WeChat Readonly' in Plugins Manager).")
+        print("  4. Ask your agent directly: '看看微信最近有哪些未读消息或收到的文档'")
     generic_args = ["-u", str(target / "server" / "mcp_server.py")]
     if account:
         generic_args.extend(["--account", account])

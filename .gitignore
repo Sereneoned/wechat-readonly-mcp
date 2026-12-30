@@ -11,7 +11,15 @@ build/
 
 # Local WeChat secrets, decrypted caches, media & ASR models (NEVER commit!)
 all_keys.json
+all_keys.json.*
 media_keys.json
+media_keys.json.*
+macos_passphrase.json
+macos_passphrase.json.*
+linux_passphrase.json
+linux_passphrase.json.*
+wechat-passphrase.json
+wechat-passphrase.json.*
 db_cache/
 decoded_images/
 voice_cache/

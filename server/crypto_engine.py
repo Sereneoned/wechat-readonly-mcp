@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import csv
 import ctypes
 import ctypes.util
 import errno
@@ -70,6 +72,184 @@ def default_state_dir() -> Path:
     return Path.home() / ".wechat-readonly-mcp"
 
 
+def safe_account_slug(name: str) -> str:
+    slug = re.sub(r"[^0-9A-Za-z._-]+", "_", (name or "").strip()).strip("._-")
+    return slug or "default"
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if `path` itself is a symlink or Windows reparse point; fail closed on unexpected stat errors."""
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ValueError(
+            f"Cannot verify private directory attributes for `{sanitize_error_message(path.name)}`: "
+            f"{sanitize_error_message(str(exc))}"
+        ) from None
+    if path.is_symlink():
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    if os.name == "nt" and (attrs & 0x0400):  # FILE_ATTRIBUTE_REPARSE_POINT
+        return True
+    return False
+
+
+def assert_non_redirected_subdir(parent: Path, *rel_parts: str) -> Path:
+    """Ensure `parent / rel_parts` resolves canonically to the exact expected child without symlink/junction redirection."""
+    canon_parent = _canonical_path_for_compare(parent)
+    cur = parent.expanduser().resolve(strict=False)
+    expected = canon_parent
+    for part in rel_parts:
+        cur = cur / part
+        expected = expected / (os.path.normcase(part) if os.name == "nt" else part)
+        if _is_reparse_or_symlink(cur):
+            raise ValueError(
+                f"Refusing redirected symlink/junction private directory: {sanitize_error_message(part)}"
+            )
+        actual = _canonical_path_for_compare(cur)
+        if actual != expected:
+            raise ValueError(
+                f"Refusing redirected private directory outside expected path: {sanitize_error_message(part)}"
+            )
+    return cur
+
+
+def resolve_account_state_dir(
+    base_state_dir: Path,
+    account_folder_name: str,
+    pinned_account: str = "",
+    *,
+    configured_dir: str = "",
+    account_dir: Path | None = None,
+) -> Path:
+    """Resolve collision-free, non-redirected private state directory for default vs pinned/explicit-dir mode."""
+    base_resolved = base_state_dir.expanduser().resolve(strict=False)
+    isolate = bool((pinned_account or "").strip() or (configured_dir or "").strip())
+    if not isolate:
+        return base_resolved
+    if account_dir is not None:
+        canon = _canonical_path_for_compare(account_dir)
+        folder_name = canon.name or account_folder_name
+        identity_key = str(canon)
+    else:
+        folder_name = (account_folder_name or "").strip()
+        identity_key = folder_name.lower() if os.name == "nt" else folder_name
+    if not folder_name:
+        raise ValueError("Cannot isolate account state directory with empty account folder name.")
+    short_hash = hashlib.sha256(identity_key.encode("utf-8")).hexdigest()[:10]
+    slug_dir = f"{short_hash}_{safe_account_slug(folder_name)}"
+    return assert_non_redirected_subdir(base_resolved, "accounts", slug_dir)
+
+
+def _canonical_path_for_compare(path: Path) -> Path:
+    """Resolve symlinks/junctions canonically for boundary comparisons even if leaf does not exist yet."""
+    expanded = path.expanduser()
+    try:
+        real = os.path.realpath(str(expanded))
+        return Path(os.path.normcase(real)) if os.name == "nt" else Path(real)
+    except OSError:
+        resolved = expanded.resolve(strict=False)
+        return Path(os.path.normcase(str(resolved))) if os.name == "nt" else resolved
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def validate_state_dir_outside_wechat(state_dir: Path, account_dir: Path) -> Path:
+    """Reject any private state directory that overlaps confirmed WeChat account dirs or xwechat_files roots."""
+    canon_state = _canonical_path_for_compare(state_dir)
+    canon_acct = _canonical_path_for_compare(account_dir)
+    if _paths_overlap(canon_state, canon_acct):
+        raise ValueError(
+            "State directory must not overlap WeChat's account directory (strict read-only & key-isolation boundary)."
+        )
+    if any(part.lower() == "xwechat_files" for part in canon_state.parts):
+        raise ValueError(
+            "State directory must not be placed inside any `xwechat_files` directory."
+        )
+    protected_roots: list[Path] = []
+    if canon_acct.parent.name.lower() == "xwechat_files":
+        protected_roots.append(canon_acct.parent)
+    # Protect every actually discovered WeChat account directory and its `xwechat_files` container
+    # (never blindly protect broad parent search roots like ~/Documents or virtual user home).
+    for item in discover_all_wechat_account_dirs():
+        adir = item.get("account_dir")
+        if not adir:
+            continue
+        c_adir = _canonical_path_for_compare(Path(adir))
+        protected_roots.append(c_adir)
+        if c_adir.parent.name.lower() == "xwechat_files":
+            protected_roots.append(c_adir.parent)
+    for root in _candidate_xwechat_roots():
+        try:
+            c_root = _canonical_path_for_compare(root)
+            if c_root.name.lower() == "xwechat_files" and root.is_dir():
+                protected_roots.append(c_root)
+        except OSError:
+            continue
+
+    for prot in protected_roots:
+        if _paths_overlap(canon_state, prot):
+            raise ValueError(
+                "State directory must not overlap any WeChat data root or account directory."
+            )
+    return state_dir.expanduser().resolve(strict=False)
+
+
+_REDACT_SQLCIPHER_LIT_RE = re.compile(r"""[xX]\\*['"][0-9a-fA-F]{16,}\\*['"]""")
+_REDACT_ESC_DQUOTED_SECRET_RE = re.compile(
+    r"""((?:\\*["']?)(?:enc_key|passphrase|v2_aes_key)(?:\\*["']?)\s*[:=]\s*\\+")((?:[^"\\]|\\(?!").)*)(\\+")""",
+    re.IGNORECASE,
+)
+_REDACT_ESC_SQUOTED_SECRET_RE = re.compile(
+    r"""((?:\\*["']?)(?:enc_key|passphrase|v2_aes_key)(?:\\*["']?)\s*[:=]\s*\\+')((?:[^'\\]|\\(?!').)*)(\\+')""",
+    re.IGNORECASE,
+)
+_REDACT_DQUOTED_SECRET_RE = re.compile(
+    r"""((?:["']?)(?:enc_key|passphrase|v2_aes_key)(?:["']?)\s*[:=]\s*")((?:[^"\\]|\\.)*)(")""",
+    re.IGNORECASE,
+)
+_REDACT_SQUOTED_SECRET_RE = re.compile(
+    r"""((?:["']?)(?:enc_key|passphrase|v2_aes_key)(?:["']?)\s*[:=]\s*')((?:[^'\\]|\\.)*)(')""",
+    re.IGNORECASE,
+)
+_REDACT_KV_SECRET_RE = re.compile(
+    r"""\b(enc_key|passphrase|v2_aes_key)\s*[:=]\s*([^\s,;'"}\]]+)""",
+    re.IGNORECASE,
+)
+_REDACT_HEX_SECRET_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64,}(?![0-9a-fA-F])")
+
+
+def sanitize_error_message(message: str, *, max_len: int = 1200) -> str:
+    """Redact any potential hex keys, SQLCipher literals (0..N escape layers), passphrases, or sensitive payloads."""
+    text = str(message or "")
+    # Redact SQLCipher x'<hex>' (including single/multi-layer escaped x\\'<hex>\\') FIRST
+    text = _REDACT_SQLCIPHER_LIT_RE.sub("x'[REDACTED]'", text)
+    text = _REDACT_ESC_DQUOTED_SECRET_RE.sub(r"\1[REDACTED]\3", text)
+    text = _REDACT_ESC_SQUOTED_SECRET_RE.sub(r"\1[REDACTED]\3", text)
+    text = _REDACT_DQUOTED_SECRET_RE.sub(r"\1[REDACTED]\3", text)
+    text = _REDACT_SQUOTED_SECRET_RE.sub(r"\1[REDACTED]\3", text)
+    text = _REDACT_KV_SECRET_RE.sub(r"\1=[REDACTED]", text)
+    text = _REDACT_HEX_SECRET_RE.sub("[REDACTED_HEX]", text)
+    if len(text) > max_len:
+        text = text[: max_len - 3] + "..."
+    return text
+
+
+class SafeArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser using a pure constant error template — zero bytes of raw user input are ever echoed."""
+
+    def error(self, message: str) -> None:
+        self.print_usage(sys.stderr)
+        sys.stderr.write(
+            f"{self.prog}: error: invalid command-line arguments (run with --help to see supported options)\n"
+        )
+        raise SystemExit(2)
+
+
 def _effective_user_home() -> Path:
     """Resolve invoking user's home directory even when executed under `sudo` on macOS/Linux."""
     sudo_user = os.environ.get("SUDO_USER", "").strip()
@@ -131,6 +311,106 @@ def _linux_xdg_documents_dir(home: Path) -> Path | None:
     return None
 
 
+def _parse_windows_config_ini_bytes(raw: bytes) -> str:
+    """Decode a WeChat 4.x `%APPDATA%/Tencent/xwechat/config/*.ini` path payload safely."""
+    if not raw:
+        return ""
+    text = ""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or (len(raw) >= 4 and raw[1::2].count(0) > len(raw) // 4):
+        try:
+            text = raw.decode("utf-16", errors="ignore")
+        except Exception:
+            text = ""
+    if not text:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            try:
+                text = raw.decode("gb18030", errors="ignore")
+            except Exception:
+                text = raw.decode("latin-1", errors="ignore")
+    cleaned = text.replace("\x00", "").strip().strip('"').strip("'")
+    if not cleaned or cleaned.lower().startswith("mydocument:"):
+        return ""
+    # Only accept plausible absolute Windows drive or UNC paths
+    if re.match(r"^[A-Za-z]:[\\/]", cleaned) or cleaned.startswith("\\\\"):
+        return cleaned
+    return ""
+
+
+def _windows_xwechat_roots_from_config(
+    *,
+    appdata_dir: Path | None = None,
+    read_registry: bool = True,
+) -> list[Path]:
+    """Discover custom Windows WeChat 4.x storage roots from xwechat/config/*.ini, Registry, and env."""
+    roots: list[Path] = []
+
+    def _add_path_candidates(raw_path: str) -> None:
+        cleaned = (raw_path or "").strip().strip('"').strip("'")
+        if not cleaned or cleaned.lower().startswith("mydocument:"):
+            return
+        p = Path(cleaned)
+        if p.name.lower() == "xwechat_files":
+            roots.append(p)
+        else:
+            roots.append(p / "xwechat_files")
+            roots.append(p)
+
+    env_root = os.environ.get("WECHAT_XWECHAT_ROOT", "").strip()
+    if env_root:
+        _add_path_candidates(env_root)
+
+    # 1. WeChat 4.x `%APPDATA%\Tencent\xwechat\config\*.ini`
+    cfg_bases: list[Path] = []
+    if appdata_dir is not None:
+        cfg_bases.append(appdata_dir / "Tencent" / "xwechat" / "config")
+    else:
+        appdata_env = os.environ.get("APPDATA", "").strip()
+        if appdata_env:
+            cfg_bases.append(Path(appdata_env) / "Tencent" / "xwechat" / "config")
+        cfg_bases.append(Path.home() / "AppData" / "Roaming" / "Tencent" / "xwechat" / "config")
+
+    for cfg_dir in cfg_bases:
+        if not cfg_dir.is_dir():
+            continue
+        try:
+            ini_files = sorted(cfg_dir.glob("*.ini"))
+        except OSError:
+            continue
+        for ini_path in ini_files:
+            try:
+                if ini_path.stat().st_size > 16 * 1024:
+                    continue
+                parsed = _parse_windows_config_ini_bytes(ini_path.read_bytes())
+                if parsed:
+                    _add_path_candidates(parsed)
+            except OSError:
+                continue
+
+    # 2. Windows Registry (`HKCU\Software\Tencent\Weixin` / `WeChat` -> `FileSavePath`)
+    if read_registry and os.name == "nt":
+        try:
+            import winreg
+
+            for subkey in (r"Software\Tencent\Weixin", r"Software\Tencent\WeChat"):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as key:
+                        for val_name in ("FileSavePath", "DataPath"):
+                            try:
+                                val, _ = winreg.QueryValueEx(key, val_name)
+                                if isinstance(val, str) and val.strip():
+                                    _add_path_candidates(val)
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+    return roots
+
+
 def _candidate_xwechat_roots() -> list[Path]:
     """Return platform-ordered candidate roots that contain WeChat 4.x `<wxid>/db_storage` folders."""
     home = _effective_user_home()
@@ -172,6 +452,8 @@ def _candidate_xwechat_roots() -> list[Path]:
             ]
         )
     else:
+        # Custom Windows storage paths from xwechat/config/*.ini, Registry, and env first
+        candidates_root.extend(_windows_xwechat_roots_from_config())
         candidates_root.append(home / "Documents" / "xwechat_files")
         # Also check Windows shell MyDocuments if redirected (e.g., OneDrive)
         if os.name == "nt":
@@ -180,16 +462,16 @@ def _candidate_xwechat_roots() -> list[Path]:
                 ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf)
                 if buf.value:
                     sh_docs = Path(buf.value) / "xwechat_files"
-                    if sh_docs not in candidates_root:
-                        candidates_root.append(sh_docs)
+                    candidates_root.append(sh_docs)
             except Exception:
                 pass
 
     deduped: list[Path] = []
-    seen: set[Path] = set()
+    seen: set[str] = set()
     for r in candidates_root:
-        if r not in seen:
-            seen.add(r)
+        key = str(r).lower() if os.name == "nt" else str(r)
+        if key not in seen:
+            seen.add(key)
             deduped.append(r)
     return deduped
 
@@ -198,6 +480,33 @@ def infer_account_username(account_dir_name: str) -> str:
     """Strip trailing WeChat 4.x random hex suffix (e.g. `wxid_abc_1234` -> `wxid_abc`)."""
     m = re.fullmatch(r"(.+)_([0-9a-fA-F]{4,})", account_dir_name or "")
     return m.group(1) if m else (account_dir_name or "")
+
+
+_FORBIDDEN_ACCOUNT_DIR_NAMES = {
+    "xwechat_files",
+    "all_users",
+    "backup",
+    "applet",
+    "wxid_anonymous",
+}
+
+
+def is_valid_wechat_account_dir(candidate: Path) -> bool:
+    """Return True iff `candidate` is a single WeChat 4.x account directory (never a container root)."""
+    try:
+        resolved = candidate.expanduser().resolve(strict=False)
+        if not resolved.is_dir() or not resolved.name:
+            return False
+        if resolved.name.lower() in _FORBIDDEN_ACCOUNT_DIR_NAMES:
+            return False
+        if not (resolved / "db_storage").is_dir():
+            return False
+        for child in resolved.iterdir():
+            if child.is_dir() and child.name.lower() != "db_storage" and (child / "db_storage").is_dir():
+                return False
+        return True
+    except OSError:
+        return False
 
 
 def discover_all_wechat_account_dirs() -> list[dict[str, Any]]:
@@ -212,17 +521,11 @@ def discover_all_wechat_account_dirs() -> list[dict[str, Any]]:
         except OSError:
             continue
         for child in children:
-            if not child.is_dir():
+            if not is_valid_wechat_account_dir(child):
                 continue
-            if child.name.lower() in {"all_users", "backup", "applet", "wxid_anonymous"}:
-                continue
-            db_storage = child / "db_storage"
-            if not db_storage.is_dir():
-                continue
-            try:
-                resolved_key = str(child.resolve(strict=False)).lower() if os.name == "nt" else str(child.resolve(strict=False))
-            except OSError:
-                resolved_key = str(child)
+            resolved_child = child.expanduser().resolve(strict=False)
+            db_storage = resolved_child / "db_storage"
+            resolved_key = str(_canonical_path_for_compare(resolved_child))
             if resolved_key in seen_paths:
                 continue
             seen_paths.add(resolved_key)
@@ -243,9 +546,9 @@ def discover_all_wechat_account_dirs() -> list[dict[str, Any]]:
                 pass
             found.append(
                 {
-                    "account_id": child.name,
-                    "username": infer_account_username(child.name),
-                    "account_dir": str(child),
+                    "account_id": resolved_child.name,
+                    "username": infer_account_username(resolved_child.name),
+                    "account_dir": str(resolved_child),
                     "db_count": db_count,
                     "last_active": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S") if mtime > 0 else "",
                     "mtime": mtime,
@@ -257,40 +560,61 @@ def discover_all_wechat_account_dirs() -> list[dict[str, Any]]:
 
 def discover_wechat_account_dir(configured_dir: str = "", account: str = "") -> Path | None:
     """Auto-discover the active or explicitly selected WeChat 4.x account folder on Windows, macOS, or Linux."""
-    if configured_dir:
-        p = Path(configured_dir).expanduser()
+    acct_filter = (account or "").strip()
+    if (configured_dir or "").strip():
+        p = Path(configured_dir).expanduser().resolve(strict=False)
+        resolved_acct: Path | None = None
         if (p / "db_storage").is_dir():
-            return p
-        if p.name == "db_storage" and p.is_dir():
-            return p.parent
-        if p.is_dir():
-            return p
+            resolved_acct = p.resolve(strict=False)
+        elif p.name.lower() == "db_storage" and p.is_dir():
+            resolved_acct = p.parent.resolve(strict=False)
+        if resolved_acct is None or not is_valid_wechat_account_dir(resolved_acct):
+            raise ValueError(
+                "Configured WeChat account directory is invalid or missing `db_storage`: "
+                f"{sanitize_error_message(str(p))}"
+            )
+        if acct_filter:
+            al = acct_filter.lower()
+            folder_l = resolved_acct.name.lower()
+            uname_l = infer_account_username(resolved_acct.name).lower()
+            if al != folder_l and al != uname_l:
+                raise ValueError(
+                    f"Conflicting account configuration: account '{sanitize_error_message(acct_filter)}' "
+                    f"does not exactly match account_dir '{resolved_acct.name}'."
+                )
+        return resolved_acct
 
     accounts = discover_all_wechat_account_dirs()
     if not accounts:
         return None
 
-    acct_filter = (account or "").strip()
     if acct_filter:
         al = acct_filter.lower()
         # Priority 1: exact match on folder name or stripped username
         for item in accounts:
             if item["account_id"].lower() == al or item["username"].lower() == al:
-                return Path(item["account_dir"])
+                cand = Path(item["account_dir"]).resolve(strict=False)
+                if is_valid_wechat_account_dir(cand):
+                    return cand
         # Priority 2: substring match (most recently active first)
         for item in accounts:
             if al in item["account_id"].lower() or al in item["username"].lower():
-                return Path(item["account_dir"])
+                cand = Path(item["account_dir"]).resolve(strict=False)
+                if is_valid_wechat_account_dir(cand):
+                    return cand
         return None
 
-    return Path(accounts[0]["account_dir"])
+    cand = Path(accounts[0]["account_dir"]).resolve(strict=False)
+    return cand if is_valid_wechat_account_dir(cand) else None
 
 
-def verify_enc_key(enc_key: bytes, db_page1: bytes) -> bool:
-    """Verify SQLCipher 4 (HMAC-SHA512) or 3.9+ (HMAC-SHA1) page 1 MAC."""
+def verify_enc_key(enc_key: bytes, db_page1: bytes, *, allow_v3_fallback: bool = True) -> bool:
+    """Verify SQLCipher 4 (HMAC-SHA512, 2 iters) or optionally 3.9+ (HMAC-SHA1, 64000 iters) page 1 MAC."""
+    if len(enc_key) != KEY_SZ or len(db_page1) < PAGE_SZ:
+        return False
     salt = db_page1[:SALT_SZ]
     mac_salt = bytes(b ^ 0x3A for b in salt)
-    # SQLCipher 4 (HMAC-SHA512, WeChat 4.x)
+    # SQLCipher 4 (HMAC-SHA512, WeChat 4.x — ~0.05 ms)
     try:
         mac_key = hashlib.pbkdf2_hmac("sha512", enc_key, mac_salt, 2, dklen=KEY_SZ)
         hmac_data = db_page1[SALT_SZ: PAGE_SZ - RESERVE_SZ + 16]
@@ -301,7 +625,9 @@ def verify_enc_key(enc_key: bytes, db_page1: bytes) -> bool:
             return True
     except Exception:
         pass
-    # Fallback HMAC-SHA1
+    if not allow_v3_fallback:
+        return False
+    # Fallback HMAC-SHA1 (legacy SQLCipher 3 — ~38 ms per miss; skip during WeChat 4.x memory scans)
     try:
         mac_key = hashlib.pbkdf2_hmac("sha1", enc_key, mac_salt, 64000, dklen=KEY_SZ)
         hmac_data = db_page1[SALT_SZ: PAGE_SZ - 32]
@@ -558,11 +884,37 @@ class FastDBCache:
 
 
 # ============================================================
-# Windows Read-Only Config.Cipher DB Key Scanner (WeChat 4.1+/4.2+)
+# Windows Read-Only Config.Cipher DB Key Scanner (WeChat 4.0+/4.1+/4.2+)
 # ============================================================
 
+_WIN_READABLE_PROTECTS = {0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80}
+_WIN_WRITABLE_PROTECTS = {0x04, 0x08, 0x40, 0x80}
+_WIN_MEM_COMMIT = 0x1000
+_WIN_MEM_PRIVATE = 0x20000
+_WIN_MEM_IMAGE = 0x1000000
+_WIN_ERROR_ACCESS_DENIED = 5
+
 if os.name == "nt":
-    _kernel32 = ctypes.windll.kernel32
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    _kernel32.OpenProcess.restype = wt.HANDLE
+    _kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    _kernel32.CloseHandle.restype = wt.BOOL
+    _kernel32.ReadProcessMemory.argtypes = [
+        wt.HANDLE,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    _kernel32.ReadProcessMemory.restype = wt.BOOL
+    _kernel32.VirtualQueryEx.argtypes = [
+        wt.HANDLE,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    _kernel32.VirtualQueryEx.restype = ctypes.c_size_t
 
     class _MBI(ctypes.Structure):
         _fields_ = [
@@ -577,53 +929,185 @@ if os.name == "nt":
             ("_pad2", wt.DWORD),
         ]
 
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD),
+            ("cntUsage", wt.DWORD),
+            ("th32ProcessID", wt.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wt.DWORD),
+            ("cntThreads", wt.DWORD),
+            ("th32ParentProcessID", wt.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wt.DWORD),
+            ("szExeFile", wt.WCHAR * 260),
+        ]
 
-def _get_weixin_pids(target_pid: int | None = None) -> list[tuple[int, int]]:
-    r = subprocess.run(
-        ["tasklist", "/FI", "IMAGENAME eq Weixin.exe", "/FO", "CSV", "/NH"],
-        capture_output=True,
-        text=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    _kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    _kernel32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.Process32FirstW.restype = wt.BOOL
+    _kernel32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.Process32NextW.restype = wt.BOOL
+else:
+    _kernel32: Any = None
+
+
+def _win_set_last_error(code: int = 0) -> None:
+    fn = getattr(ctypes, "set_last_error", None)
+    if fn is not None:
+        fn(code)
+
+
+def _win_get_last_error() -> int:
+    fn = getattr(ctypes, "get_last_error", None)
+    return int(fn()) if fn is not None else 0
+
+
+def _parse_tasklist_csv(stdout: str, image_name: str = "") -> list[tuple[int, int]]:
+    """Parse `tasklist /FO CSV /NH` output across arbitrary Windows locales without crashing on memory units."""
     pids: list[tuple[int, int]] = []
-    for line in r.stdout.strip().splitlines():
-        if not line.strip():
+    img_lower = (image_name or "").strip().lower()
+    for row in csv.reader((stdout or "").splitlines()):
+        if len(row) < 5:
             continue
-        parts = line.strip('"').split('","')
-        if len(parts) >= 5 and parts[1].strip().isdigit():
-            pid = int(parts[1])
-            mem = int(parts[4].replace(",", "").replace(" K", "").strip() or "0")
-            pids.append((pid, mem))
+        if img_lower and row[0].strip().lower() != img_lower:
+            continue
+        pid_str = row[1].strip()
+        if not pid_str.isdigit():
+            continue
+        mem_digits = re.sub(r"\D+", "", row[4])
+        mem_kb = int(mem_digits) if mem_digits else 0
+        pids.append((int(pid_str), mem_kb))
     pids.sort(key=lambda x: x[1], reverse=True)
+    return pids
+
+
+def _enum_windows_pids_toolhelp(image_name: str) -> list[tuple[int, int]]:
+    """Native Win32 CreateToolhelp32Snapshot fallback when `tasklist` is unavailable or blocked."""
+    if os.name != "nt":
+        return []
+    snap = _kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return []
+    target_lower = image_name.lower()
+    found: list[tuple[int, int]] = []
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        ok = _kernel32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            if (pe.szExeFile or "").lower() == target_lower:
+                found.append((int(pe.th32ProcessID), 0))
+            ok = _kernel32.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        _kernel32.CloseHandle(snap)
+    return found
+
+
+def _get_windows_pids_by_name(image_name: str, target_pid: int | None = None) -> list[tuple[int, int]]:
+    pids: list[tuple[int, int]] = []
+    if os.name == "nt":
+        try:
+            r = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if r.returncode == 0:
+                pids = _parse_tasklist_csv(r.stdout, image_name=image_name)
+        except Exception:
+            pids = []
+        if not pids:
+            pids = _enum_windows_pids_toolhelp(image_name)
     if target_pid is not None and target_pid > 0:
         filtered = [item for item in pids if item[0] == target_pid]
         return filtered if filtered else [(target_pid, 0)]
     return pids
 
 
-def _read_proc_mem(h: int, addr: int, sz: int) -> bytes | None:
+def _get_weixin_pids(target_pid: int | None = None) -> list[tuple[int, int]]:
+    return _get_windows_pids_by_name("Weixin.exe", target_pid=target_pid)
+
+
+def _get_legacy_wechat3_pids() -> list[tuple[int, int]]:
+    return _get_windows_pids_by_name("WeChat.exe")
+
+
+def _windows_is_admin() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _read_proc_mem(h: Any, addr: int, sz: int) -> bytes | None:
+    if sz <= 0:
+        return None
     buf = ctypes.create_string_buffer(sz)
     n = ctypes.c_size_t(0)
-    if _kernel32.ReadProcessMemory(h, ctypes.c_uint64(addr), buf, sz, ctypes.byref(n)):
+    if _kernel32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, sz, ctypes.byref(n)):
         return buf.raw[: n.value]
     return None
 
 
-def _enum_proc_regions(h: int) -> list[tuple[int, int]]:
-    regs: list[tuple[int, int]] = []
+def _enum_proc_regions_detailed(h: Any) -> list[tuple[int, int, int, int]]:
+    """Return committed readable Windows memory regions as `(base, size, protect, mem_type)`."""
+    regs: list[tuple[int, int, int, int]] = []
     addr = 0
     mbi = _MBI()
-    readable = {0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80}
     while addr < 0x7FFFFFFFFFFF:
-        if _kernel32.VirtualQueryEx(h, ctypes.c_uint64(addr), ctypes.byref(mbi), ctypes.sizeof(mbi)) == 0:
+        if _kernel32.VirtualQueryEx(h, ctypes.c_void_p(addr), ctypes.byref(mbi), ctypes.sizeof(mbi)) == 0:
             break
-        if mbi.State == 0x1000 and mbi.Protect in readable and 0 < mbi.RegionSize < 500 * 1024 * 1024:
-            regs.append((mbi.BaseAddress, mbi.RegionSize))
+        if (
+            mbi.State == _WIN_MEM_COMMIT
+            and mbi.Protect in _WIN_READABLE_PROTECTS
+            and 0 < mbi.RegionSize < 500 * 1024 * 1024
+        ):
+            regs.append((int(mbi.BaseAddress), int(mbi.RegionSize), int(mbi.Protect), int(mbi.Type)))
         nxt = mbi.BaseAddress + mbi.RegionSize
         if nxt <= addr:
             break
         addr = nxt
     return regs
+
+
+def _enum_proc_regions(h: Any) -> list[tuple[int, int]]:
+    return [(base, size) for base, size, _prot, _mtype in _enum_proc_regions_detailed(h)]
+
+
+def _iter_win_region_chunks(
+    h: Any,
+    base: int,
+    size: int,
+    *,
+    chunk_size: int = 16 * 1024 * 1024,
+    overlap: int = 256,
+) -> Iterator[tuple[int, bytes]]:
+    """Read a Windows memory region directly when small, or in overlapping chunks when large."""
+    if size <= chunk_size:
+        data = _read_proc_mem(h, base, size)
+        if data:
+            yield base, data
+        return
+    offset = 0
+    tail = b""
+    while offset < size:
+        to_read = min(chunk_size, size - offset)
+        data = _read_proc_mem(h, base + offset, to_read)
+        if not data:
+            offset += to_read
+            tail = b""
+            continue
+        window = tail + data
+        yield base + offset - len(tail), window
+        tail = data[-overlap:] if overlap > 0 and len(data) >= overlap else data
+        offset += len(data)
 
 
 def _xor_repeat(data: bytes, mask: bytes) -> bytes:
@@ -685,35 +1169,250 @@ def derive_keys_from_passphrase(
         salt = bytes.fromhex(salt_hex)
         enc_key = hashlib.pbkdf2_hmac("sha512", passphrase_bytes, salt, 256000, dklen=KEY_SZ)
         for _rel, _fp, _sz, s, page1 in db_files:
-            if s == salt_hex and verify_enc_key(enc_key, page1):
+            if s == salt_hex and verify_enc_key(enc_key, page1, allow_v3_fallback=False):
                 key_map[salt_hex] = enc_key.hex()
                 break
     return key_map
+
+
+def classify_db_path_status(db_path: Path) -> str:
+    """Classify a database path via direct os.stat/open: 'readable', 'confirmed_missing', or 'unreadable'.
+
+    Unlike `Path.exists()`, never conflates transient OS errors (such as WinError 21/1921) with file deletion.
+    """
+    try:
+        os.stat(db_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "confirmed_missing"
+    except OSError:
+        return "unreadable"
+    try:
+        with open(db_path, "rb") as f:
+            f.read(1)
+        return "readable"
+    except (FileNotFoundError, NotADirectoryError):
+        return "confirmed_missing"
+    except OSError:
+        return "unreadable"
+
+
+def _should_preserve_existing_entry(
+    norm_rel: str,
+    info: dict[str, Any],
+    db_dir: str,
+    collected_rels: set[str] | None,
+) -> bool:
+    """Decide whether an existing cached key entry not in the newly built result should be preserved.
+
+    Preserves entries whose DB was NOT scanned in this pass (`norm_rel not in collected_rels`) and is either:
+    - currently unreadable/uncertain (e.g. PermissionError / WinError 21 / 1921), OR
+    - recovered to readable after scan failure and cryptographically verifies against page 1.
+    Never preserves confirmed-missing DBs (`FileNotFoundError` / `NotADirectoryError`).
+    """
+    if not db_dir:
+        return False
+    if collected_rels is not None and norm_rel in collected_rels:
+        return False
+    db_path = Path(db_dir) / Path(*norm_rel.split("/"))
+    st = classify_db_path_status(db_path)
+    if st == "confirmed_missing":
+        return False
+    if st == "unreadable":
+        return True
+    # Recovered between scan and write: verify cached enc_key against page 1 (fail-safe: preserve on transient OSError)
+    try:
+        with open(db_path, "rb") as f:
+            p1 = f.read(PAGE_SZ)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    if len(p1) < PAGE_SZ:
+        return False
+    khex = str(info.get("enc_key", "")).strip().lower()
+    return bool(re.fullmatch(r"[0-9a-f]{64}", khex) and verify_enc_key(bytes.fromhex(khex), p1, allow_v3_fallback=False))
+
+
+def _load_existing_keys_strict_io(path: Path) -> dict[str, Any]:
+    """Read optional existing keys JSON; propagate all non-ENOENT OSErrors (including WinError 21/1921)."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    try:
+        parsed = json.loads(raw_text)
+        return strip_key_metadata(parsed) if isinstance(parsed, dict) else {}
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return {}
+
+
+def _load_required_keys_strict(source_keys: Path) -> dict[str, Any]:
+    """Strictly read and validate a required sync source keys JSON; fail on any missing, unreadable, corrupt, empty, or malformed entry."""
+    raw_text = source_keys.read_text(encoding="utf-8")
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Sync source keys file must contain a JSON object.")
+    cleaned: dict[str, Any] = {}
+    for k, v in parsed.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError("Sync source keys file contains an invalid database path key.")
+        if k.startswith("_"):
+            continue
+        if not isinstance(v, dict):
+            raise ValueError("Sync source keys file contains a non-object database key entry.")
+        raw_enc = v.get("enc_key")
+        if not isinstance(raw_enc, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", raw_enc):
+            raise ValueError("Sync source keys file contains a missing, non-string, or malformed `enc_key`.")
+        entry = dict(v)
+        entry["enc_key"] = raw_enc.lower()
+        if "salt" in v:
+            raw_salt = v["salt"]
+            if not isinstance(raw_salt, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", raw_salt):
+                raise ValueError("Sync source keys file contains a non-string or malformed `salt`.")
+            entry["salt"] = raw_salt.lower()
+        cleaned[k] = entry
+    if not cleaned:
+        raise ValueError("Sync source keys file contains no valid database keys.")
+    return cleaned
 
 
 def _write_keys_file(
     db_files: list[tuple[str, str, int, str, bytes]],
     key_map: dict[str, str],
     output_path: Path,
+    *,
+    db_dir: str = "",
+    preserve_unreadable: bool = True,
+    verified_rels_out: list[str] | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
-    for rel, _fp, sz, salt_hex, _p1 in db_files:
-        if salt_hex in key_map:
-            result[rel] = {
-                "enc_key": key_map[salt_hex],
-                "salt": salt_hex,
-                "size_mb": round(sz / 1024 / 1024, 1),
-            }
+    verified_rels_local: list[str] = []
+    for rel, _fp, sz, salt_hex, page1 in db_files:
+        khex = str(key_map.get(rel) or key_map.get(salt_hex) or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", khex):
+            continue
+        if not verify_enc_key(bytes.fromhex(khex), page1, allow_v3_fallback=False):
+            continue
+        result[rel] = {
+            "enc_key": khex,
+            "salt": salt_hex,
+            "size_mb": round(sz / 1024 / 1024, 1),
+        }
+        verified_rels_local.append(rel)
+    if verified_rels_out is not None:
+        verified_rels_out.clear()
+        verified_rels_out.extend(verified_rels_local)
+    # Require at least one newly verified database BEFORE merging any preserved entries!
     if not result:
         raise RuntimeError("No database keys could be verified against WeChat 4.x databases")
+    # Preserve existing cached entries whose on-disk DB was temporarily unreadable during scan or write.
+    # Call _load_existing_keys_strict_io directly (NO is_file() pre-check that swallows WinError 21/1921!).
+    if preserve_unreadable and db_dir:
+        existing = _load_existing_keys_strict_io(output_path)
+        collected_rels = {rel.replace("\\", "/") for rel, _fp, _sz, _s, _p1 in db_files}
+        for raw_rel, info in existing.items():
+            norm = raw_rel.replace("\\", "/")
+            if norm in result:
+                continue
+            if _should_preserve_existing_entry(norm, info, db_dir, collected_rels):
+                result[norm] = info
     output_path.parent.mkdir(parents=True, exist_ok=True)
     _fix_posix_ownership_and_mode(output_path.parent, 0o700)
     tmp = Path(str(output_path) + f".tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
-    _fix_posix_ownership_and_mode(tmp, 0o600)
-    os.replace(tmp, output_path)
-    _fix_posix_ownership_and_mode(output_path, 0o600)
+    try:
+        tmp.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+        _fix_posix_ownership_and_mode(tmp, 0o600)
+        os.replace(tmp, output_path)
+        _fix_posix_ownership_and_mode(output_path, 0o600)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return result
+
+
+def sync_keys_file_to_targets(
+    source_keys: Path,
+    targets: list[Path],
+    *,
+    db_dir: str = "",
+    account_dir: Path | None = None,
+    passphrase_src: Path | None = None,
+    passphrase_filename: str = "",
+    enforce_posix_mode: bool = False,
+) -> None:
+    """Atomically sync keys (and optional passphrase) to additional state dirs while preserving unreadable-DB entries."""
+    # Required sync source MUST exist, be readable, and contain valid keys (fail loudly otherwise!)
+    src_dict = _load_required_keys_strict(source_keys)
+    raw_ph = passphrase_src.read_bytes() if passphrase_src is not None else None
+    src_resolved = source_keys.resolve(strict=False)
+
+    # Pass 1: validate all target boundaries & strictly pre-read all existing target caches BEFORE writing any target
+    prepared: list[tuple[Path, Path | None, dict[str, Any] | None]] = []
+    for d in targets:
+        if account_dir is not None:
+            validate_state_dir_outside_wechat(d, account_dir)
+        dst_keys = d / "all_keys.json"
+        if dst_keys.resolve(strict=False) != src_resolved:
+            merged = dict(src_dict)
+            if db_dir:
+                # Direct strict I/O without is_file() pre-check so WinError 21/1921 aborts before touching any target
+                dst_existing = _load_existing_keys_strict_io(dst_keys)
+                for raw_rel, info in dst_existing.items():
+                    norm = raw_rel.replace("\\", "/")
+                    if norm in merged:
+                        continue
+                    if _should_preserve_existing_entry(norm, info, db_dir, collected_rels=None):
+                        merged[norm] = info
+            prepared.append((d, dst_keys, merged))
+        else:
+            prepared.append((d, None, None))
+
+    # Pass 2: create dirs and atomically replace each prepared target
+    for d, dst_keys, merged in prepared:
+        d.mkdir(parents=True, exist_ok=True)
+        if enforce_posix_mode:
+            _fix_posix_ownership_and_mode(d, 0o700)
+
+        if dst_keys is not None and merged is not None:
+            tmp = Path(str(dst_keys) + f".tmp.{os.getpid()}")
+            try:
+                tmp.write_text(json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8")
+                if enforce_posix_mode:
+                    _fix_posix_ownership_and_mode(tmp, 0o600)
+                os.replace(tmp, dst_keys)
+                if enforce_posix_mode:
+                    _fix_posix_ownership_and_mode(dst_keys, 0o600)
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+
+        if raw_ph is not None and passphrase_filename:
+            dst_ph = d / passphrase_filename
+            if passphrase_src is None or dst_ph.resolve(strict=False) != passphrase_src.resolve(strict=False):
+                tmp_p = Path(str(dst_ph) + f".tmp.{os.getpid()}")
+                try:
+                    tmp_p.write_bytes(raw_ph)
+                    if enforce_posix_mode:
+                        _fix_posix_ownership_and_mode(tmp_p, 0o600)
+                    os.replace(tmp_p, dst_ph)
+                    if enforce_posix_mode:
+                        _fix_posix_ownership_and_mode(dst_ph, 0o600)
+                except Exception:
+                    try:
+                        tmp_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
 
 
 # ============================================================
@@ -726,16 +1425,18 @@ MACOS_DEFAULT_APP_PATH = "/Applications/WeChat.app"
 
 def default_macos_passphrase_paths(state_dir: Path | None = None) -> list[Path]:
     home = _effective_user_home()
-    paths: list[Path] = []
-    if state_dir is not None:
-        paths.append(state_dir / "macos_passphrase.json")
     default_dir = home / ".wechat-readonly-mcp"
-    p_def = default_dir / "macos_passphrase.json"
-    if p_def not in paths:
-        paths.append(p_def)
-    # Also interoperate seamlessly with wcdb-key-tool's saved passphrase if present
-    paths.append(home / ".wcdb-key-tool" / "wechat-passphrase.json")
-    return paths
+    if state_dir is not None:
+        canon_s = _canonical_path_for_compare(state_dir)
+        canon_d = _canonical_path_for_compare(default_dir)
+        # Isolated per-account state directories must NEVER fall back to shared global passphrases
+        if canon_s != canon_d:
+            return [state_dir / "macos_passphrase.json"]
+    return [
+        default_dir / "macos_passphrase.json",
+        # Also interoperate seamlessly with wcdb-key-tool's saved passphrase in default single-account mode
+        home / ".wcdb-key-tool" / "wechat-passphrase.json",
+    ]
 
 
 def load_macos_passphrase(state_dir: Path | None = None) -> str | None:
@@ -761,10 +1462,17 @@ def save_macos_passphrase(passphrase_hex: str, state_dir: Path | None = None) ->
     _fix_posix_ownership_and_mode(target_dir, 0o700)
     path = target_dir / "macos_passphrase.json"
     tmp = Path(str(path) + f".tmp.{os.getpid()}")
-    tmp.write_text(json.dumps({"passphrase": clean}, indent=2), encoding="utf-8")
-    _fix_posix_ownership_and_mode(tmp, 0o600)
-    os.replace(tmp, path)
-    _fix_posix_ownership_and_mode(path, 0o600)
+    try:
+        tmp.write_text(json.dumps({"passphrase": clean}, indent=2), encoding="utf-8")
+        _fix_posix_ownership_and_mode(tmp, 0o600)
+        os.replace(tmp, path)
+        _fix_posix_ownership_and_mode(path, 0o600)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -780,9 +1488,29 @@ def parse_lldb_passphrase(lldb_output: str) -> str | None:
     return None
 
 
-def check_macos_environment(app_path: str = MACOS_DEFAULT_APP_PATH, state_dir: Path | None = None) -> dict[str, Any]:
+def check_macos_environment(
+    app_path: str = MACOS_DEFAULT_APP_PATH,
+    state_dir: Path | None = None,
+    account: str = "",
+    account_dir: str = "",
+) -> dict[str, Any]:
     """Inspect macOS prerequisites without modifying files or printing secrets."""
-    acct = discover_wechat_account_dir(os.environ.get("WECHAT_ACCOUNT_DIR", ""))
+    effective_account = (account or os.environ.get("WECHAT_ACCOUNT", "")).strip()
+    effective_account_dir = (account_dir or os.environ.get("WECHAT_ACCOUNT_DIR", "")).strip()
+    acct = discover_wechat_account_dir(effective_account_dir, account=effective_account)
+    base_state = (state_dir or (_effective_user_home() / ".wechat-readonly-mcp")).expanduser().resolve(strict=False)
+    effective_state: Path | None = None
+    if acct is not None:
+        effective_state = resolve_account_state_dir(
+            base_state,
+            acct.name,
+            effective_account,
+            configured_dir=effective_account_dir,
+            account_dir=acct,
+        )
+        effective_state = validate_state_dir_outside_wechat(effective_state, acct)
+    elif not effective_account and not effective_account_dir:
+        effective_state = base_state
     app_exists = Path(app_path).exists()
     lldb_path = shutil.which("lldb") or ""
     hardened_runtime = None
@@ -820,7 +1548,8 @@ def check_macos_environment(app_path: str = MACOS_DEFAULT_APP_PATH, state_dir: P
         "lldb_path": lldb_path,
         "hardened_runtime": hardened_runtime,
         "codesign_note": codesign_note,
-        "passphrase_cached": load_macos_passphrase(state_dir) is not None,
+        "state_dir": str(effective_state) if effective_state is not None else "",
+        "passphrase_cached": (load_macos_passphrase(effective_state) is not None) if effective_state is not None else False,
     }
 
 
@@ -1008,6 +1737,41 @@ def capture_macos_passphrase_lldb(timeout: int = 180) -> str:
     )
 
 
+def _prune_deleted_cached_keys(
+    existing: dict[str, Any],
+    db_dir: str,
+    db_files: list[tuple[str, str, int, str, bytes]],
+    output_path: Path,
+) -> tuple[dict[str, Any], bool]:
+    """Prune cached entries ONLY when their .db file is confirmed deleted on disk (never on transient OSError)."""
+    collected_rels = {rel.replace("\\", "/") for rel, _fp, _sz, _s, _p1 in db_files}
+    has_unreadable_existing = False
+    confirmed_deleted = False
+    for raw_rel in existing:
+        norm = raw_rel.replace("\\", "/")
+        if norm in collected_rels:
+            continue
+        db_path = Path(db_dir) / Path(*norm.split("/"))
+        st = classify_db_path_status(db_path)
+        if st == "confirmed_missing":
+            confirmed_deleted = True
+        else:
+            # File still exists or returned transient OS error (e.g. PermissionError / WinError 21/1921)
+            has_unreadable_existing = True
+
+    if has_unreadable_existing:
+        return existing, True
+    if confirmed_deleted:
+        active_map = {
+            rel: str(info["enc_key"]).strip().lower()
+            for rel, _fp, _sz, _salt_hex, _p1 in db_files
+            if (info := normalize_key_lookup(existing, rel)) is not None
+        }
+        pruned = _write_keys_file(db_files, active_map, output_path, db_dir=db_dir)
+        return pruned, False
+    return existing, False
+
+
 def extract_macos_db_keys(
     db_dir: str,
     output_path: Path,
@@ -1030,15 +1794,17 @@ def extract_macos_db_keys(
             existing = strip_key_metadata(json.loads(output_path.read_text(encoding="utf-8")))
             if existing and all(
                 (info := normalize_key_lookup(existing, rel)) is not None
-                and verify_enc_key(bytes.fromhex(info["enc_key"]), page1)
+                and verify_enc_key(bytes.fromhex(info["enc_key"]), page1, allow_v3_fallback=False)
                 for rel, _fp, _sz, _salt, page1 in db_files
             ):
+                final_keys, had_unreadable = _prune_deleted_cached_keys(existing, db_dir, db_files, output_path)
                 return {
                     "matched": len(db_files),
                     "total": len(db_files),
+                    "unreadable_cached": had_unreadable,
                     "elapsed_sec": round(time.time() - t0, 2),
                     "source": "cached_keys",
-                    "keys": existing,
+                    "keys": final_keys,
                 }
         except Exception:
             pass
@@ -1050,9 +1816,10 @@ def extract_macos_db_keys(
         if key_map:
             if passphrase_hex:
                 save_macos_passphrase(ph, state_dir)
-            result = _write_keys_file(db_files, key_map, output_path)
+            verified_rels: list[str] = []
+            result = _write_keys_file(db_files, key_map, output_path, db_dir=db_dir, verified_rels_out=verified_rels)
             return {
-                "matched": len(result),
+                "matched": len(verified_rels),
                 "total": len(db_files),
                 "elapsed_sec": round(time.time() - t0, 2),
                 "source": "pbkdf2_passphrase",
@@ -1065,9 +1832,10 @@ def extract_macos_db_keys(
         try:
             key_map = scan_macos_memory_raw_keys(db_files, salt_to_dbs)
             if key_map:
-                result = _write_keys_file(db_files, key_map, output_path)
+                verified_rels = []
+                result = _write_keys_file(db_files, key_map, output_path, db_dir=db_dir, verified_rels_out=verified_rels)
                 return {
-                    "matched": len(result),
+                    "matched": len(verified_rels),
                     "total": len(db_files),
                     "elapsed_sec": round(time.time() - t0, 2),
                     "source": "macos_memory_scan",
@@ -1088,9 +1856,10 @@ def extract_macos_db_keys(
         key_map = derive_keys_from_passphrase(captured, db_files, salt_to_dbs)
         if not key_map:
             raise RuntimeError("Captured passphrase did not verify against any local WeChat 4.x database.")
-        result = _write_keys_file(db_files, key_map, output_path)
+        verified_rels = []
+        result = _write_keys_file(db_files, key_map, output_path, db_dir=db_dir, verified_rels_out=verified_rels)
         return {
-            "matched": len(result),
+            "matched": len(verified_rels),
             "total": len(db_files),
             "elapsed_sec": round(time.time() - t0, 2),
             "source": "macos_lldb_pbkdf2",
@@ -1474,15 +2243,17 @@ def scan_linux_memory_keys(
 
 def default_linux_passphrase_paths(state_dir: Path | None = None) -> list[Path]:
     home = _effective_user_home()
-    paths: list[Path] = []
-    if state_dir is not None:
-        paths.append(state_dir / "linux_passphrase.json")
     default_dir = home / ".wechat-readonly-mcp"
-    p_def = default_dir / "linux_passphrase.json"
-    if p_def not in paths:
-        paths.append(p_def)
-    paths.append(home / ".wcdb-key-tool" / "wechat-passphrase.json")
-    return paths
+    if state_dir is not None:
+        canon_s = _canonical_path_for_compare(state_dir)
+        canon_d = _canonical_path_for_compare(default_dir)
+        # Isolated per-account state directories must NEVER fall back to shared global passphrases
+        if canon_s != canon_d:
+            return [state_dir / "linux_passphrase.json"]
+    return [
+        default_dir / "linux_passphrase.json",
+        home / ".wcdb-key-tool" / "wechat-passphrase.json",
+    ]
 
 
 def load_linux_passphrase(state_dir: Path | None = None) -> str | None:
@@ -1508,10 +2279,17 @@ def save_linux_passphrase(passphrase_hex: str, state_dir: Path | None = None) ->
     _fix_posix_ownership_and_mode(target_dir, 0o700)
     path = target_dir / "linux_passphrase.json"
     tmp = Path(str(path) + f".tmp.{os.getpid()}")
-    tmp.write_text(json.dumps({"passphrase": clean}, indent=2), encoding="utf-8")
-    _fix_posix_ownership_and_mode(tmp, 0o600)
-    os.replace(tmp, path)
-    _fix_posix_ownership_and_mode(path, 0o600)
+    try:
+        tmp.write_text(json.dumps({"passphrase": clean}, indent=2), encoding="utf-8")
+        _fix_posix_ownership_and_mode(tmp, 0o600)
+        os.replace(tmp, path)
+        _fix_posix_ownership_and_mode(path, 0o600)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -1537,16 +2315,32 @@ def check_linux_environment(
 ) -> dict[str, Any]:
     """Inspect Linux prerequisites without modifying files or printing secrets."""
     accounts = discover_all_wechat_account_dirs()
+    effective_account = (account or os.environ.get("WECHAT_ACCOUNT", "")).strip()
+    effective_account_dir = (account_dir or os.environ.get("WECHAT_ACCOUNT_DIR", "")).strip()
     acct = discover_wechat_account_dir(
-        account_dir or os.environ.get("WECHAT_ACCOUNT_DIR", ""),
-        account=account or os.environ.get("WECHAT_ACCOUNT", ""),
+        effective_account_dir,
+        account=effective_account,
     )
     pids = [pid for pid, _ in _linux_find_wechat_pids()]
     ptrace_scope = _linux_read_ptrace_scope()
     gdb_path = shutil.which("gdb") or ""
     lldb_path = shutil.which("lldb") or ""
-    effective_state = state_dir or (_effective_user_home() / ".wechat-readonly-mcp")
+    base_state = (state_dir or (_effective_user_home() / ".wechat-readonly-mcp")).expanduser().resolve(strict=False)
+    effective_state: Path | None = None
+    if acct is not None:
+        effective_state = resolve_account_state_dir(
+            base_state,
+            acct.name,
+            effective_account,
+            configured_dir=effective_account_dir,
+            account_dir=acct,
+        )
+        effective_state = validate_state_dir_outside_wechat(effective_state, acct)
+    elif not effective_account and not effective_account_dir:
+        effective_state = base_state
     notes: list[str] = []
+    if (effective_account or effective_account_dir) and acct is None:
+        notes.append("Requested WeChat account was not discovered; refusing to inspect shared global cache.")
     if ptrace_scope is not None and ptrace_scope != 0:
         notes.append(
             f"kernel.yama.ptrace_scope={ptrace_scope}: run `sudo python3 scripts/linux_setup_keys.py` once "
@@ -1563,14 +2357,15 @@ def check_linux_environment(
         "wechat_running": bool(pids),
         "wechat_pids": pids,
         "account_dir": str(acct) if acct else "",
+        "state_dir": str(effective_state) if effective_state is not None else "",
         "available_accounts": accounts,
         "ptrace_scope": ptrace_scope,
         "gdb_available": bool(gdb_path),
         "gdb_path": gdb_path,
         "lldb_available": bool(lldb_path),
         "lldb_path": lldb_path,
-        "passphrase_cached": load_linux_passphrase(effective_state) is not None,
-        "all_keys_cached": (effective_state / "all_keys.json").is_file(),
+        "passphrase_cached": (load_linux_passphrase(effective_state) is not None) if effective_state is not None else False,
+        "all_keys_cached": (effective_state / "all_keys.json").is_file() if effective_state is not None else False,
         "notes": notes,
     }
 
@@ -1697,15 +2492,17 @@ def extract_linux_db_keys(
             existing = strip_key_metadata(json.loads(output_path.read_text(encoding="utf-8")))
             if existing and all(
                 (info := normalize_key_lookup(existing, rel)) is not None
-                and verify_enc_key(bytes.fromhex(info["enc_key"]), page1)
+                and verify_enc_key(bytes.fromhex(info["enc_key"]), page1, allow_v3_fallback=False)
                 for rel, _fp, _sz, _salt, page1 in db_files
             ):
+                final_keys, had_unreadable = _prune_deleted_cached_keys(existing, db_dir, db_files, output_path)
                 return {
                     "matched": len(db_files),
                     "total": len(db_files),
+                    "unreadable_cached": had_unreadable,
                     "elapsed_sec": round(time.time() - t0, 2),
                     "source": "cached_keys",
-                    "keys": existing,
+                    "keys": final_keys,
                 }
         except Exception:
             pass
@@ -1717,9 +2514,10 @@ def extract_linux_db_keys(
         if key_map:
             if passphrase_hex:
                 save_linux_passphrase(ph, state_dir)
-            result = _write_keys_file(db_files, key_map, output_path)
+            verified_rels: list[str] = []
+            result = _write_keys_file(db_files, key_map, output_path, db_dir=db_dir, verified_rels_out=verified_rels)
             return {
-                "matched": len(result),
+                "matched": len(verified_rels),
                 "total": len(db_files),
                 "elapsed_sec": round(time.time() - t0, 2),
                 "source": "pbkdf2_passphrase",
@@ -1731,9 +2529,10 @@ def extract_linux_db_keys(
         try:
             key_map = scan_linux_memory_keys(db_files, salt_to_dbs, target_pid=target_pid)
             if key_map:
-                result = _write_keys_file(db_files, key_map, output_path)
+                verified_rels = []
+                result = _write_keys_file(db_files, key_map, output_path, db_dir=db_dir, verified_rels_out=verified_rels)
                 return {
-                    "matched": len(result),
+                    "matched": len(verified_rels),
                     "total": len(db_files),
                     "elapsed_sec": round(time.time() - t0, 2),
                     "source": "linux_memory_scan",
@@ -1752,9 +2551,10 @@ def extract_linux_db_keys(
         key_map = derive_keys_from_passphrase(captured, db_files, salt_to_dbs)
         if not key_map:
             raise RuntimeError("Captured passphrase did not verify against any local Linux WeChat 4.x database.")
-        result = _write_keys_file(db_files, key_map, output_path)
+        verified_rels = []
+        result = _write_keys_file(db_files, key_map, output_path, db_dir=db_dir, verified_rels_out=verified_rels)
         return {
-            "matched": len(result),
+            "matched": len(verified_rels),
             "total": len(db_files),
             "elapsed_sec": round(time.time() - t0, 2),
             "source": "linux_debugger_pbkdf2",
@@ -1766,6 +2566,489 @@ def extract_linux_db_keys(
         "Run once in Terminal: `sudo python3 scripts/linux_setup_keys.py` "
         "(or import keys offline via `--import-keys`)."
     )
+
+
+def check_windows_environment(
+    state_dir: Path | None = None,
+    account: str = "",
+    account_dir: str = "",
+) -> dict[str, Any]:
+    """Inspect Windows WeChat 4.x prerequisites without modifying files or printing secrets."""
+    candidate_roots = _candidate_xwechat_roots()
+    accounts = discover_all_wechat_account_dirs()
+    effective_account = (account or os.environ.get("WECHAT_ACCOUNT", "")).strip()
+    effective_account_dir = (account_dir or os.environ.get("WECHAT_ACCOUNT_DIR", "")).strip()
+    acct = discover_wechat_account_dir(
+        effective_account_dir,
+        account=effective_account,
+    )
+    weixin_pids = _get_weixin_pids()
+    legacy_pids = _get_legacy_wechat3_pids()
+    pid_details: list[dict[str, Any]] = []
+    access_denied_any = False
+    for pid, mem_kb in weixin_pids:
+        can_open = False
+        open_err = 0
+        if os.name == "nt" and _kernel32 is not None:
+            _win_set_last_error(0)
+            h = _kernel32.OpenProcess(0x0410, False, pid)
+            if h:
+                can_open = True
+                _kernel32.CloseHandle(h)
+            else:
+                open_err = _win_get_last_error()
+                if open_err == _WIN_ERROR_ACCESS_DENIED:
+                    access_denied_any = True
+        pid_details.append(
+            {
+                "pid": pid,
+                "rss_mb": round(mem_kb / 1024.0, 1),
+                "can_open": can_open,
+                "open_error": open_err,
+            }
+        )
+
+    base_state = (state_dir or default_state_dir()).expanduser().resolve(strict=False)
+    effective_state: Path | None = None
+    if acct is not None:
+        effective_state = resolve_account_state_dir(
+            base_state,
+            acct.name,
+            effective_account,
+            configured_dir=effective_account_dir,
+            account_dir=acct,
+        )
+        effective_state = validate_state_dir_outside_wechat(effective_state, acct)
+    elif not effective_account and not effective_account_dir:
+        effective_state = base_state
+    keys_path = (effective_state / "all_keys.json") if effective_state is not None else None
+    all_keys_cached = bool(keys_path is not None and keys_path.is_file())
+    db_count = 0
+    cached_keys_total = 0
+    cached_keys_valid = 0
+    if all_keys_cached and keys_path is not None:
+        try:
+            cached_keys_total = len(strip_key_metadata(json.loads(keys_path.read_text(encoding="utf-8"))))
+        except Exception:
+            cached_keys_total = 0
+    if acct and (acct / "db_storage").is_dir():
+        db_files, _ = collect_db_files(str(acct / "db_storage"))
+        db_count = len(db_files)
+        if all_keys_cached and keys_path is not None and db_files:
+            try:
+                loaded = strip_key_metadata(json.loads(keys_path.read_text(encoding="utf-8")))
+                for rel, _fp, _sz, _sh, p1 in db_files:
+                    info = normalize_key_lookup(loaded, rel)
+                    if not info:
+                        continue
+                    khex = str(info.get("enc_key", "")).strip().lower()
+                    if re.fullmatch(r"[0-9a-f]{64}", khex) and verify_enc_key(
+                        bytes.fromhex(khex), p1, allow_v3_fallback=False
+                    ):
+                        cached_keys_valid += 1
+            except Exception:
+                pass
+
+    notes: list[str] = []
+    if not weixin_pids:
+        if legacy_pids:
+            notes.append(
+                "Detected WeChat 3.x (WeChat.exe), not WeChat 4.x (Weixin.exe). "
+                "WeChat Readonly MCP requires WeChat 4.x."
+            )
+        else:
+            notes.append("Weixin.exe is not running. Launch and log in to WeChat 4.x first.")
+    if access_denied_any:
+        notes.append(
+            "OpenProcess returned ERROR_ACCESS_DENIED (5) for at least one Weixin.exe process. "
+            "WeChat is likely running as Administrator (common right after an update) or blocked by security software. "
+            "Quit and relaunch WeChat normally (non-Admin), or run `python scripts/windows_setup_keys.py` as Administrator once."
+        )
+    if not acct:
+        legacy_dir = Path.home() / "Documents" / "WeChat Files"
+        if legacy_dir.is_dir():
+            notes.append(
+                "No WeChat 4.x `xwechat_files` directory found (only legacy `WeChat Files` for 3.x was seen). "
+                "Upgrade to WeChat 4.x or pass `--account-dir` / `WECHAT_ACCOUNT_DIR` if stored elsewhere."
+            )
+        else:
+            notes.append(
+                "No WeChat 4.x `xwechat_files/<wxid>/db_storage` folder discovered. "
+                "If you moved WeChat's storage folder, pass `--account-dir <path>` or set `WECHAT_ACCOUNT_DIR`."
+            )
+    elif db_count > 0 and cached_keys_valid == 0:
+        notes.append("No verified cached keys yet. Run `python scripts/windows_setup_keys.py` to unlock and pre-warm keys.")
+
+    return {
+        "platform": sys.platform,
+        "arch": platform.machine(),
+        "is_admin": _windows_is_admin(),
+        "wechat_running": bool(weixin_pids),
+        "wechat_pids": pid_details,
+        "legacy_wechat3_running": bool(legacy_pids),
+        "discovered_xwechat_roots": [str(r) for r in candidate_roots if r.is_dir()],
+        "account_dir": str(acct) if acct else "",
+        "available_accounts": accounts,
+        "db_count": db_count,
+        "state_dir": str(effective_state) if effective_state is not None else "",
+        "all_keys_cached": all_keys_cached,
+        "cached_keys_total": cached_keys_total,
+        "cached_keys_valid": cached_keys_valid,
+        "notes": notes,
+    }
+
+
+def _scan_windows_salt_anchored_chunk(
+    chunk: bytes,
+    remaining: set[str],
+    salt_bytes_map: dict[str, bytes],
+    salt_to_page1: dict[str, bytes],
+    seen_cands: set[tuple[str, str | None]],
+    key_map: dict[str, str],
+) -> int:
+    """Scan a memory chunk for WeChat 4.0.x raw `x'<hex>'` literals and salt-anchored 32-byte keys."""
+    matched = 0
+    for m in WINDOWS_CONFIG_LITERAL_RE.finditer(chunk):
+        run = m.group(1).decode("ascii").lower()
+        if len(run) < 64:
+            continue
+        khex = run[:64]
+        esalt = run[64:96] if len(run) >= 96 else None
+        cand = (khex, esalt)
+        if cand in seen_cands:
+            continue
+        seen_cands.add(cand)
+        kbytes = bytes.fromhex(khex)
+        if not _probable_key(kbytes):
+            continue
+        targets = [esalt] if (esalt and esalt in remaining) else list(remaining)
+        for sh in targets:
+            if verify_enc_key(kbytes, salt_to_page1[sh], allow_v3_fallback=False):
+                key_map[sh] = khex
+                remaining.discard(sh)
+                matched += 1
+                break
+
+    if not remaining:
+        return matched
+
+    for sh in list(remaining):
+        sb = salt_bytes_map[sh]
+        pos = chunk.find(sb)
+        while pos >= 0 and sh in remaining:
+            w_start = max(0, (pos - 128) & ~7)
+            w_end = min(len(chunk) - KEY_SZ, pos + 128)
+            cand_offsets = list(range(w_start, w_end + 1, 8))
+            for rel_off in (-32, -48, -64, 16, 24, 32):
+                off = pos + rel_off
+                if 0 <= off <= len(chunk) - KEY_SZ and off not in cand_offsets:
+                    cand_offsets.append(off)
+            for off in cand_offsets:
+                kbytes = chunk[off : off + KEY_SZ]
+                if not _probable_key(kbytes):
+                    continue
+                khex = kbytes.hex()
+                cand = (khex, sh)
+                if cand in seen_cands:
+                    continue
+                seen_cands.add(cand)
+                if verify_enc_key(kbytes, salt_to_page1[sh], allow_v3_fallback=False):
+                    key_map[sh] = khex
+                    remaining.discard(sh)
+                    matched += 1
+                    break
+            pos = chunk.find(sb, pos + 16)
+    return matched
+
+
+def extract_windows_db_keys(
+    db_dir: str,
+    output_path: Path,
+    *,
+    target_pid: int | None = None,
+    merge_existing: bool = True,
+) -> dict[str, Any]:
+    """Fast, resilient 3-phase read-only Windows DB key scanner for WeChat 4.0+/4.1+/4.2+."""
+    t0 = time.time()
+    db_files, salt_to_dbs = collect_db_files(db_dir)
+    if not db_files:
+        raise RuntimeError(f"No WeChat 4.x SQLCipher .db files found under: {db_dir}")
+
+    pids = _get_weixin_pids(target_pid=target_pid)
+    if not pids:
+        legacy = _get_legacy_wechat3_pids()
+        if legacy:
+            raise RuntimeError(
+                "Weixin.exe (WeChat 4.x) is not running, while legacy WeChat.exe (WeChat 3.x) was detected. "
+                "WeChat Readonly MCP requires WeChat 4.x."
+            )
+        raise RuntimeError("Weixin.exe is not running; open and log in to WeChat 4.x first to extract keys.")
+
+    salt_to_page1: dict[str, bytes] = {}
+    for _rel, _fp, _sz, sh, p1 in db_files:
+        salt_to_page1.setdefault(sh, p1)
+
+    key_map: dict[str, str] = {}
+    remaining = set(salt_to_dbs.keys())
+    seen_cands: set[tuple[str, str | None]] = set()
+    access_denied_pids: list[int] = []
+    opened_pids: list[int] = []
+    cfg_ptrs_by_pid: dict[int, list[int]] = {}
+    total_needles = 0
+    source = "windows_config_cipher"
+
+    def _verify_decoded_blob(blob: bytes, *, try_plain: bool = False) -> int:
+        matched_now = 0
+        candidates_bufs = [_xor_repeat(blob, WINDOWS_CONFIG_XOR_MASK)]
+        if try_plain:
+            candidates_bufs.append(blob)
+        for buf in candidates_bufs:
+            for m in WINDOWS_CONFIG_LITERAL_RE.finditer(buf):
+                run = m.group(1).decode("ascii").lower()
+                if len(run) < 64:
+                    continue
+                khex = run[:64]
+                esalt = run[64:96] if len(run) >= 96 else None
+                cand = (khex, esalt)
+                if cand in seen_cands:
+                    continue
+                seen_cands.add(cand)
+                kbytes = bytes.fromhex(khex)
+                if not _probable_key(kbytes):
+                    continue
+                targets = [esalt] if (esalt and esalt in remaining) else list(remaining)
+                for sh in targets:
+                    if verify_enc_key(kbytes, salt_to_page1[sh], allow_v3_fallback=False):
+                        key_map[sh] = khex
+                        remaining.discard(sh)
+                        matched_now += 1
+                        break
+        return matched_now
+
+    def _scan_config_cipher_in_regions(
+        h: Any,
+        needle_regions: list[tuple[int, int]],
+        node_regions: list[tuple[int, int]],
+        pid_cfg_ptrs: list[int],
+        pid_cfg_seen: set[int],
+    ) -> int:
+        needle_addrs: set[int] = set()
+        for base, size in needle_regions:
+            for c_base, data in _iter_win_region_chunks(h, base, size, overlap=64):
+                pos = data.find(WINDOWS_CONFIG_CIPHER_NAME)
+                while pos >= 0:
+                    needle_addrs.add(c_base + pos)
+                    pos = data.find(WINDOWS_CONFIG_CIPHER_NAME, pos + 1)
+        if not needle_addrs:
+            return 0
+        patterns = [
+            struct.pack("<Q", a) + struct.pack("<Q", len(WINDOWS_CONFIG_CIPHER_NAME))
+            for a in needle_addrs
+        ]
+        for base, size in node_regions:
+            if not remaining:
+                break
+            for c_base, data in _iter_win_region_chunks(h, base, size, overlap=64):
+                if not remaining:
+                    break
+                for pat in patterns:
+                    pos = data.find(pat)
+                    while pos >= 0:
+                        node_addr = c_base + pos - 0x10
+                        if node_addr >= 0x10000:
+                            node = _read_proc_mem(h, node_addr, 0x50)
+                            if node and len(node) >= 0x40:
+                                if (
+                                    _u64(node, 0x10) in needle_addrs
+                                    and _u64(node, 0x18) == len(WINDOWS_CONFIG_CIPHER_NAME)
+                                ):
+                                    cfg_ptr = _u64(node, 0x28)
+                                    if 0x10000 <= cfg_ptr < WINDOWS_MAX_USER_ADDRESS:
+                                        if cfg_ptr not in pid_cfg_seen:
+                                            pid_cfg_seen.add(cfg_ptr)
+                                            pid_cfg_ptrs.append(cfg_ptr)
+                                        obj = _read_proc_mem(h, cfg_ptr + 0x88, 0x28)
+                                        if obj and len(obj) >= 0x18:
+                                            dptr = _u64(obj, 0x8)
+                                            dlen = _u64(obj, 0x10)
+                                            if (
+                                                0 < dlen <= WINDOWS_CONFIG_BLOB_MAX
+                                                and 0x10000 <= dptr < WINDOWS_MAX_USER_ADDRESS
+                                            ):
+                                                blob = _read_proc_mem(h, dptr, int(dlen))
+                                                if blob and len(blob) == dlen:
+                                                    _verify_decoded_blob(blob, try_plain=False)
+                        pos = data.find(pat, pos + 1)
+        return len(needle_addrs)
+
+    # Phase 1 (Fast Path — ~1.2-1.5s): MEM_IMAGE+PAGE_READONLY needles -> MEM_PRIVATE+writable nodes (+0x88)
+    for pid, _mem_kb in pids:
+        if not remaining:
+            break
+        _win_set_last_error(0)
+        h = _kernel32.OpenProcess(0x0410, False, pid)
+        if not h:
+            if _win_get_last_error() == _WIN_ERROR_ACCESS_DENIED:
+                access_denied_pids.append(pid)
+            continue
+        opened_pids.append(pid)
+        pid_cfg_ptrs: list[int] = []
+        pid_cfg_seen: set[int] = set()
+        try:
+            regs = _enum_proc_regions_detailed(h)
+            img_ro = [(b, s) for b, s, p, t in regs if t == _WIN_MEM_IMAGE and p == 0x02]
+            priv_rw = [(b, s) for b, s, p, t in regs if t == _WIN_MEM_PRIVATE and p in _WIN_WRITABLE_PROTECTS]
+            total_needles += _scan_config_cipher_in_regions(h, img_ro, priv_rw, pid_cfg_ptrs, pid_cfg_seen)
+        finally:
+            _kernel32.CloseHandle(h)
+        if pid_cfg_ptrs:
+            cfg_ptrs_by_pid[pid] = pid_cfg_ptrs
+
+    # Phase 2a (Struct Offset Drift Probe — runs ONLY if Phase 1 found cfg_ptrs but matched 0 keys)
+    if not key_map and cfg_ptrs_by_pid:
+        for pid, cfg_ptrs in cfg_ptrs_by_pid.items():
+            if not remaining:
+                break
+            h = _kernel32.OpenProcess(0x0410, False, pid)
+            if not h:
+                continue
+            try:
+                for cfg_ptr in cfg_ptrs:
+                    if not remaining:
+                        break
+                    block = _read_proc_mem(h, cfg_ptr + 0x40, 0xE0)
+                    if not block or len(block) < 0x20:
+                        continue
+                    for rel_off in range(0, len(block) - 0x18 + 1, 8):
+                        abs_off = 0x40 + rel_off
+                        if abs_off == 0x88:
+                            continue
+                        dptr = _u64(block, rel_off + 0x8)
+                        dlen = _u64(block, rel_off + 0x10)
+                        if 0 < dlen <= WINDOWS_CONFIG_BLOB_MAX and 0x10000 <= dptr < WINDOWS_MAX_USER_ADDRESS:
+                            blob = _read_proc_mem(h, dptr, int(dlen))
+                            if blob and len(blob) == dlen:
+                                if _verify_decoded_blob(blob, try_plain=True) > 0:
+                                    source = "windows_config_cipher_offset_probe"
+            finally:
+                _kernel32.CloseHandle(h)
+
+    # Phase 2b (Broader Region Fallback — runs ONLY if Phase 1+2a matched 0 keys and needles were missed in img_ro)
+    if not key_map and opened_pids and total_needles == 0:
+        for pid in opened_pids[:2]:
+            if not remaining:
+                break
+            h = _kernel32.OpenProcess(0x0410, False, pid)
+            if not h:
+                continue
+            pid_cfg_ptrs = []
+            pid_cfg_seen = set()
+            try:
+                regs = _enum_proc_regions_detailed(h)
+                broad_needle_regs = [(b, s) for b, s, p, t in regs if not (t == _WIN_MEM_IMAGE and p == 0x02)]
+                all_node_regs = [(b, s) for b, s, _p, _t in regs]
+                n_found = _scan_config_cipher_in_regions(
+                    h, broad_needle_regs, all_node_regs, pid_cfg_ptrs, pid_cfg_seen
+                )
+                total_needles += n_found
+                if key_map:
+                    source = "windows_config_cipher_broad"
+                elif pid_cfg_ptrs:
+                    for cfg_ptr in pid_cfg_ptrs:
+                        block = _read_proc_mem(h, cfg_ptr + 0x40, 0xE0)
+                        if not block or len(block) < 0x20:
+                            continue
+                        for rel_off in range(0, len(block) - 0x18 + 1, 8):
+                            dptr = _u64(block, rel_off + 0x8)
+                            dlen = _u64(block, rel_off + 0x10)
+                            if 0 < dlen <= WINDOWS_CONFIG_BLOB_MAX and 0x10000 <= dptr < WINDOWS_MAX_USER_ADDRESS:
+                                blob = _read_proc_mem(h, dptr, int(dlen))
+                                if blob and len(blob) == dlen and _verify_decoded_blob(blob, try_plain=True) > 0:
+                                    source = "windows_config_cipher_broad"
+            finally:
+                _kernel32.CloseHandle(h)
+
+    # Phase 3 (WeChat 4.0.x Raw Literal & Salt-Anchored Fallback — runs ONLY if Phases 1 & 2 matched 0 keys)
+    if not key_map and opened_pids:
+        salt_bytes_map = {sh: bytes.fromhex(sh) for sh in remaining}
+        for pid in opened_pids[:2]:
+            if not remaining:
+                break
+            h = _kernel32.OpenProcess(0x0410, False, pid)
+            if not h:
+                continue
+            try:
+                regs = _enum_proc_regions_detailed(h)
+                priv_rw = [(b, s) for b, s, p, t in regs if t == _WIN_MEM_PRIVATE and p in _WIN_WRITABLE_PROTECTS]
+                for base, size in priv_rw:
+                    if not remaining:
+                        break
+                    for _c_base, chunk in _iter_win_region_chunks(h, base, size, chunk_size=8 * 1024 * 1024, overlap=256):
+                        if not remaining:
+                            break
+                        if _scan_windows_salt_anchored_chunk(
+                            chunk, remaining, salt_bytes_map, salt_to_page1, seen_cands, key_map
+                        ) > 0:
+                            source = "windows_raw_memory_fallback"
+            finally:
+                _kernel32.CloseHandle(h)
+
+    # Preserve verified keys for dormant/unopened DBs from existing all_keys.json
+    if merge_existing:
+        need_merge = [
+            row
+            for row in db_files
+            if not (
+                (cand := str(key_map.get(row[0]) or key_map.get(row[3]) or "").strip().lower())
+                and re.fullmatch(r"[0-9a-f]{64}", cand)
+                and verify_enc_key(bytes.fromhex(cand), row[4], allow_v3_fallback=False)
+            )
+        ]
+        if need_merge:
+            existing = _load_existing_keys_strict_io(output_path)
+            for rel, _fp, _sz, sh, p1 in need_merge:
+                info = normalize_key_lookup(existing, rel)
+                if not info:
+                    continue
+                khex = str(info.get("enc_key", "")).strip().lower()
+                if re.fullmatch(r"[0-9a-f]{64}", khex) and verify_enc_key(
+                    bytes.fromhex(khex), p1, allow_v3_fallback=False
+                ):
+                    key_map[rel] = khex
+                    remaining.discard(sh)
+
+    if not key_map:
+        if not opened_pids and access_denied_pids:
+            raise PermissionError(
+                f"OpenProcess(0x0410) was denied (ERROR_ACCESS_DENIED) for Weixin.exe PID(s) {access_denied_pids}. "
+                "This usually happens when WeChat was started as Administrator (e.g. right after an update) "
+                "or when security software blocks read-only process memory reads. "
+                "Quit and relaunch WeChat normally (non-Admin), or run `python scripts/windows_setup_keys.py` "
+                "from an Administrator terminal once."
+            )
+        total_cfg = sum(len(v) for v in cfg_ptrs_by_pid.values())
+        raise RuntimeError(
+            f"No WeChat 4.x database keys matched across {len(opened_pids)} Weixin.exe process(es) "
+            f"(needles={total_needles}, config_nodes={total_cfg}, dbs={len(db_files)}). "
+            "Confirm that: (1) WeChat 4.x is fully logged in past the QR screen, "
+            "(2) the discovered account directory matches the logged-in account "
+            "(run `python scripts/windows_setup_keys.py --check` or pass `--account-dir`), and "
+            "(3) no security tool is blocking read-only memory reads."
+        )
+
+    verified_rels: list[str] = []
+    result = _write_keys_file(db_files, key_map, output_path, db_dir=db_dir, verified_rels_out=verified_rels)
+    verified_set = set(verified_rels)
+    unmatched_dbs = [rel for rel, _fp, _sz, _sh, _p1 in db_files if rel not in verified_set]
+    return {
+        "matched": len(verified_rels),
+        "total": len(db_files),
+        "unmatched_dbs": unmatched_dbs,
+        "elapsed_sec": round(time.time() - t0, 2),
+        "source": source,
+        "access_denied_pids": access_denied_pids,
+        "keys": result,
+    }
 
 
 def extract_all_db_keys(
@@ -1781,97 +3064,7 @@ def extract_all_db_keys(
         return extract_linux_db_keys(db_dir, output_path, allow_interactive_debugger=False, target_pid=target_pid)
     if os.name != "nt":
         raise RuntimeError(f"Unsupported platform for automatic key extraction: {sys.platform}")
-
-    db_files, salt_to_dbs = collect_db_files(db_dir)
-
-    pids = _get_weixin_pids(target_pid=target_pid)
-    if not pids:
-        raise RuntimeError("Weixin.exe is not running; open WeChat first to refresh keys")
-
-    key_map: dict[str, str] = {}
-    remaining = set(salt_to_dbs.keys())
-    t0 = time.time()
-
-    for pid, _ in pids:
-        if not remaining:
-            break
-        h = _kernel32.OpenProcess(0x0410, False, pid)
-        if not h:
-            continue
-        try:
-            regs = _enum_proc_regions(h)
-            needle_addrs: set[int] = set()
-            for base, size in regs:
-                data = _read_proc_mem(h, base, size)
-                if not data:
-                    continue
-                pos = data.find(WINDOWS_CONFIG_CIPHER_NAME)
-                while pos >= 0:
-                    needle_addrs.add(base + pos)
-                    pos = data.find(WINDOWS_CONFIG_CIPHER_NAME, pos + 1)
-
-            if not needle_addrs:
-                continue
-
-            patterns = [
-                struct.pack("<Q", a) + struct.pack("<Q", len(WINDOWS_CONFIG_CIPHER_NAME))
-                for a in needle_addrs
-            ]
-            seen_cands: set[tuple[str, str | None]] = set()
-            for base, size in regs:
-                if not remaining:
-                    break
-                data = _read_proc_mem(h, base, size)
-                if not data:
-                    continue
-                for pat in patterns:
-                    pos = data.find(pat)
-                    while pos >= 0:
-                        node = _read_proc_mem(h, base + pos - 0x10, 0x50)
-                        if node and len(node) >= 0x40:
-                            if _u64(node, 0x10) in needle_addrs and _u64(node, 0x18) == len(WINDOWS_CONFIG_CIPHER_NAME):
-                                cfg_ptr = _u64(node, 0x28)
-                                if 0x10000 <= cfg_ptr < WINDOWS_MAX_USER_ADDRESS:
-                                    obj = _read_proc_mem(h, cfg_ptr + 0x88, 0x28)
-                                    if obj and len(obj) >= 0x18:
-                                        dptr = _u64(obj, 0x8)
-                                        dlen = _u64(obj, 0x10)
-                                        if 0 < dlen <= WINDOWS_CONFIG_BLOB_MAX and 0x10000 <= dptr < WINDOWS_MAX_USER_ADDRESS:
-                                            blob = _read_proc_mem(h, dptr, int(dlen))
-                                            if blob and len(blob) == dlen:
-                                                decoded = _xor_repeat(blob, WINDOWS_CONFIG_XOR_MASK)
-                                                for m in WINDOWS_CONFIG_LITERAL_RE.finditer(decoded):
-                                                    run = m.group(1).decode("ascii").lower()
-                                                    if len(run) < 64:
-                                                        continue
-                                                    khex = run[:64]
-                                                    esalt = run[64:96] if len(run) >= 96 else None
-                                                    cand = (khex, esalt)
-                                                    if cand in seen_cands:
-                                                        continue
-                                                    seen_cands.add(cand)
-                                                    kbytes = bytes.fromhex(khex)
-                                                    if not _probable_key(kbytes):
-                                                        continue
-                                                    targets = [esalt] if esalt in remaining else list(remaining)
-                                                    for sh in targets:
-                                                        for _rel, _fp, _sz, s, p1 in db_files:
-                                                            if s == sh and verify_enc_key(kbytes, p1):
-                                                                key_map[sh] = khex
-                                                                remaining.discard(sh)
-                                                                break
-                        pos = data.find(pat, pos + 1)
-        finally:
-            _kernel32.CloseHandle(h)
-
-    result = _write_keys_file(db_files, key_map, output_path)
-    return {
-        "matched": len(result),
-        "total": len(db_files),
-        "elapsed_sec": round(time.time() - t0, 2),
-        "source": "windows_config_cipher",
-        "keys": result,
-    }
+    return extract_windows_db_keys(db_dir, output_path, target_pid=target_pid)
 
 
 # ============================================================
@@ -2107,7 +3300,13 @@ def scan_v2_image_key_from_weixin(
         if not h:
             continue
         try:
-            for base, size in _enum_proc_regions(h):
+            detailed = _enum_proc_regions_detailed(h)
+            ordered = [
+                (b, s) for b, s, p, t in detailed if t == _WIN_MEM_PRIVATE and p in _WIN_WRITABLE_PROTECTS
+            ] + [
+                (b, s) for b, s, p, t in detailed if not (t == _WIN_MEM_PRIVATE and p in _WIN_WRITABLE_PROTECTS)
+            ]
+            for base, size in ordered:
                 if size > 150 * 1024 * 1024:
                     continue
                 data = _read_proc_mem(h, base, size)

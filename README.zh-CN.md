@@ -56,12 +56,12 @@
 
 前置条件：**Windows 10/11**、**macOS（Apple Silicon / Intel）** 或 **Linux（x86_64 / ARM64）**、**微信 4.x**、**Python 3.10+**。
 
-### 平台支持一览（v1.3.0）
+### 平台支持一览（v1.3.1）
 
 | 能力 | Windows 微信 4.x | macOS 微信 4.x | Linux 微信 4.x（原生 / Flatpak / Snap） |
 | :--- | :--- | :--- | :--- |
-| **数据目录自动发现** | `Documents/xwechat_files/<wxid>`（含 OneDrive 重定向） | `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<wxid>` | `~/Documents/xwechat_files`、中文 `XDG_DOCUMENTS_DIR`（`~/文档/xwechat_files`）、`~/xwechat_files`、Flatpak `com.tencent.WeChat`、Snap |
-| **数据库密钥解锁** | 零交互只读 `Config.Cipher` 扫描 | 首次 `scripts/macos_setup_keys.py`（4.0.x 内存扫描 / 4.1.10+ LLDB PBKDF2），之后永久免 `sudo` | 4 级管线 `scripts/linux_setup_keys.py`（缓存 → 离线 PBKDF2 → 只读 `/proc` + `process_vm_readv` → 可选 GDB/LLDB `PKCS5_PBKDF2_HMAC`），日常 100% 免 `sudo` |
+| **数据目录自动发现** | 自动解析 `%APPDATA%\Tencent\xwechat\config\*.ini`、注册表自定义路径、`Documents/xwechat_files/<wxid>`（含 OneDrive 重定向）及 `WECHAT_XWECHAT_ROOT` | `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<wxid>` | `~/Documents/xwechat_files`、中文 `XDG_DOCUMENTS_DIR`（`~/文档/xwechat_files`）、`~/xwechat_files`、Flatpak `com.tencent.WeChat`、Snap |
+| **数据库密钥解锁** | 极速只读 3 阶段扫描（Windows 微信 4.2.1.57 / 24 库实测约 2.5 秒，原约 16.5 秒：`Config.Cipher` → 偏移探测 → 4.0.x 原始兜底），配独立诊断/预热助手 `scripts/windows_setup_keys.py` | 首次 `scripts/macos_setup_keys.py`（4.0.x 内存扫描 / 4.1.10+ LLDB PBKDF2），之后永久免 `sudo` | 4 级管线 `scripts/linux_setup_keys.py`（缓存 → 离线 PBKDF2 → 只读 `/proc` + `process_vm_readv` → 可选 GDB/LLDB `PKCS5_PBKDF2_HMAC`），日常 100% 免 `sudo` |
 | **多开微信指定只读** | 支持（`--account` / `--pid` + 独立缓存与路径沙盒） | 支持（`--account` / `--account-dir`） | 支持（`--account` / `--pid`） |
 | **SQLCipher 4 WAL / 文档 / V2+WXGF 图 / 离线语音** | 全部支持 | 全部支持 | 全部支持（`kvcomm` 自动覆盖 `~/.xwechat` / Flatpak / Snap） |
 
@@ -76,7 +76,18 @@ python3 scripts/install.py --install-deps --download-asr
 
 - `--install-deps`：自动安装 `requirements.txt` 中的解密、文档解析、图片解码与语音依赖；
 - `--download-asr`：自动从 `k2-fsa/sherpa-onnx` 官方 Release 下载约 160 MB 的 `SenseVoiceSmall int8` 离线语音模型到 `~/.wechat-readonly-mcp/asr_models/`（如不需要语音转写可省略此参数）；
-- **Windows 用户**：保持微信处于登录状态，重启 Antigravity 即可在所有新老对话中直接自然语言调用；
+- **Windows 用户（v1.3.1 优化扫描耗时并内置诊断助手）**：
+  1. 确认安装并已扫码登录 **Windows 微信 4.x**（进程名为 `Weixin.exe`，数据目录为 `xwechat_files`；不是旧版 3.9 `WeChat.exe`）；
+  2. 推荐在终端先运行一次只读自检与密钥预热（独立于 MCP 客户端超时窗口运行，实测微信 4.2.1.57 / 24 库约 2.5 秒完成，并自动兼容修改到 D 盘等自定义存储路径）：
+     ```powershell
+     python scripts/windows_setup_keys.py --check
+     python scripts/windows_setup_keys.py
+     ```
+  3. 常见失败排查：
+     - 若 `--check` 显示 `open_error: 5`（`ERROR_ACCESS_DENIED`）：说明微信以管理员身份启动（刚更新完安装包后很常见），**彻底退出微信再以普通权限重新打开**，或用管理员终端运行一次 `python scripts/windows_setup_keys.py` 即可；
+     - 若微信改过文件存储位置且未被自动识别：传 `--account-dir "D:\你的路径\xwechat_files\wxid_xxx"`（或在 MCP 配置中设 `WECHAT_ACCOUNT_DIR`）；
+     - 若已有 `all_keys.json`（例如 `wcdb-key-tool` 导出），也可离线导入：`python scripts/windows_setup_keys.py --import-keys C:\path\to\all_keys.json`；
+  4. 重启 Antigravity 或其他 MCP 客户端，即可在所有新老对话中直接自然语言调用；
 - **macOS 用户（首次需完成一次性密钥初始化，之后日常运行完全免 `sudo`）**：
   1. 确保已安装 Xcode 命令行工具（`xcode-select --install`，提供 `lldb`），并在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选终端（若沙盒目录受限）；
   2. 先做一次环境自检：
@@ -106,8 +117,8 @@ python3 scripts/install.py --install-deps --download-asr
      - 如已有 `all_keys.json` 或 passphrase JSON，可直接免 `sudo` 离线导入：`python3 scripts/linux_setup_keys.py --import-keys /path/to/all_keys.json`；
      - 若系统 `kernel.yama.ptrace_scope=0`，日常无需 `sudo` 即可只读刷新密钥。
 - **多开微信指定只读某个账号（v1.3.0 新增）**：
-  - 安装时直接锁定账号：`python3 scripts/install.py --account wxid_work_1234`（或在 MCP 配置中给 `server/mcp_server.py` 传 `--account <账号目录或wxid>` / `--pid <PID>`，也可设环境变量 `WECHAT_ACCOUNT` / `WECHAT_ACCOUNT_DIR` / `WECHAT_PID`）；
-  - 每个锁定账号拥有独立的密钥、数据库缓存与路径沙盒，绝不串号，也无法越权读取其他微信账号文件。
+  - 安装时直接锁定账号：`python3 scripts/install.py --account wxid_work_1234`（或在 MCP 配置中给 `server/mcp_server.py` 传 `--account <账号目录或wxid>` / `--account-dir <路径>`，也可设环境变量 `WECHAT_ACCOUNT` / `WECHAT_ACCOUNT_DIR`；多实例扫描时可额外搭配 `--pid` / `WECHAT_PID` 指定进程）；
+  - 通过 `--account` / `WECHAT_ACCOUNT` 或 `--account-dir` / `WECHAT_ACCOUNT_DIR` 显式锁定账号后，会为该账号分配独立的密钥、数据库缓存、语音缓存与路径白名单（多实例仅传 `--pid` 仅限定扫描进程，需同时配合账号参数才能启用独立账号状态目录）。
 
 卸载插件：
 

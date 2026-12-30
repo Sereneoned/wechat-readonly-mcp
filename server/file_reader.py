@@ -244,11 +244,56 @@ def _inspect_or_read_zip(path: Path, zip_member: str = "") -> tuple[str, dict[st
                 pass
 
 
-def validate_allowed_path(path: Path, allowed_roots: list[Path]) -> Path:
+_SENSITIVE_KEY_FILE_PREFIXES = (
+    "all_keys.json",
+    "media_keys.json",
+    "macos_passphrase.json",
+    "linux_passphrase.json",
+    "wechat-passphrase.json",
+    "_mtimes.json",
+)
+
+
+def _is_sensitive_key_filename(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return any(low == pref or low.startswith(pref + ".") for pref in _SENSITIVE_KEY_FILE_PREFIXES)
+
+
+def validate_allowed_path(
+    path: Path,
+    allowed_roots: list[Path],
+    *,
+    denied_roots: list[Path] | None = None,
+    roots_precanonicalized: bool = False,
+) -> Path:
     resolved = path.resolve(strict=True)
     if not resolved.is_file():
         raise ValueError(f"Not a regular file: {resolved}")
-    if not any(resolved.is_relative_to(r.resolve(strict=False)) for r in allowed_roots):
+    if _is_sensitive_key_filename(resolved.name):
+        raise ValueError("Access to private WeChat key/passphrase state files is strictly prohibited.")
+    canon_file = Path(os.path.normcase(os.path.realpath(str(resolved)))) if os.name == "nt" else Path(os.path.realpath(str(resolved)))
+    if denied_roots:
+        for droot in denied_roots:
+            canon_denied = (
+                Path(os.path.normcase(os.path.realpath(str(droot.expanduser()))))
+                if os.name == "nt"
+                else Path(os.path.realpath(str(droot.expanduser())))
+            )
+            if canon_file == canon_denied or canon_file.is_relative_to(canon_denied):
+                raise ValueError("Access to private MCP state directory files is strictly prohibited.")
+    if roots_precanonicalized:
+        canon_allowed = [
+            Path(os.path.normcase(str(r))) if os.name == "nt" else Path(str(r))
+            for r in allowed_roots
+        ]
+    else:
+        canon_allowed = [
+            Path(os.path.normcase(os.path.realpath(str(r.expanduser()))))
+            if os.name == "nt"
+            else Path(os.path.realpath(str(r.expanduser())))
+            for r in allowed_roots
+        ]
+    if not any(canon_file.is_relative_to(ar) for ar in canon_allowed):
         raise ValueError(f"Path is outside allowed WeChat directories: {resolved}")
     if resolved.stat().st_size > MAX_FILE_BYTES:
         raise ValueError(f"File exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB safety limit")

@@ -12,7 +12,12 @@ _SERVER_DIR = Path(__file__).resolve().parent
 if str(_SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(_SERVER_DIR))
 
-from crypto_engine import discover_all_wechat_account_dirs, list_running_wechat_pids  # noqa: E402
+from crypto_engine import (  # noqa: E402
+    SafeArgumentParser,
+    discover_all_wechat_account_dirs,
+    list_running_wechat_pids,
+    sanitize_error_message,
+)
 from wechat_store import WeChatReadonlyStore  # noqa: E402
 
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
@@ -501,7 +506,7 @@ class WeChatMCPServer:
                 return ok({
                     "protocolVersion": ver,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "wechat-readonly", "version": "1.3.0"},
+                    "serverInfo": {"name": "wechat-readonly", "version": "1.3.1"},
                 })
             if method == "ping":
                 return ok({})
@@ -517,11 +522,11 @@ class WeChatMCPServer:
                 except Exception as exc:
                     return ok({
                         "isError": True,
-                        "content": [{"type": "text", "text": f"Error: {exc}"}],
+                        "content": [{"type": "text", "text": f"Error: {sanitize_error_message(str(exc))}"}],
                     })
-            return err(-32601, f"Method not found: {method}")
+            return err(-32601, f"Method not found: {sanitize_error_message(str(method))}")
         except Exception as exc:
-            return err(-32603, str(exc))
+            return err(-32603, sanitize_error_message(str(exc)))
 
 
 def _read_stdio_message(stdin_buf: Any) -> tuple[dict[str, Any] | None, str]:
@@ -556,13 +561,13 @@ def _write_stdio_message(stdout_buf: Any, payload: dict[str, Any], framing: str)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="WeChat Readonly MCP Server (WeChat 4.x — Windows / macOS / Linux)")
+    parser = SafeArgumentParser(description="WeChat Readonly MCP Server (WeChat 4.x — Windows / macOS / Linux)")
     parser.add_argument("--data-dir", default="", help="Persistent plugin state/cache directory")
     parser.add_argument("--account", default="", help="Pin to a specific WeChat account ID or wxid (for multi-account / multi-instance setups)")
     parser.add_argument("--account-dir", default="", help="Explicit path to a specific xwechat_files/<wxid> directory")
     parser.add_argument("--pid", type=int, default=0, help="Pin live read-only key scan to a specific WeChat process PID")
     args = parser.parse_args()
-    data_dir = Path(args.data_dir) if args.data_dir.strip() else None
+    data_dir = Path(args.data_dir).expanduser().resolve(strict=False) if args.data_dir.strip() else None
     server = WeChatMCPServer(
         data_dir=data_dir,
         account_dir=args.account_dir.strip(),
@@ -575,7 +580,7 @@ def main() -> None:
         try:
             msg, framing = _read_stdio_message(stdin_buf)
         except Exception as exc:
-            sys.stderr.write(f"[wechat-readonly] parse error: {exc}\n")
+            sys.stderr.write(f"[wechat-readonly] parse error: {sanitize_error_message(str(exc))}\n")
             sys.stderr.flush()
             continue
         if msg is None:

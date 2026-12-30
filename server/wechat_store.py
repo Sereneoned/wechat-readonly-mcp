@@ -17,18 +17,30 @@ from typing import Any
 import zstandard as zstd
 
 from crypto_engine import (
+    PAGE_SZ,
     FastDBCache,
+    _canonical_path_for_compare,
+    _get_legacy_wechat3_pids,
     _linux_read_ptrace_scope,
+    _windows_is_admin,
+    assert_non_redirected_subdir,
+    classify_db_path_status,
     decode_wechat_dat_image,
     default_state_dir,
     discover_all_wechat_account_dirs,
     discover_wechat_account_dir,
     extract_all_db_keys,
     infer_account_username,
+    is_valid_wechat_account_dir,
     list_running_wechat_pids,
     load_linux_passphrase,
     load_macos_passphrase,
+    normalize_key_lookup,
+    resolve_account_state_dir,
+    sanitize_error_message,
     strip_key_metadata,
+    validate_state_dir_outside_wechat,
+    verify_enc_key,
 )
 from file_reader import read_local_file, validate_allowed_path
 from voice_engine import LocalVoiceTranscriber
@@ -178,8 +190,7 @@ class WeChatReadonlyStore:
         account: str = "",
         target_pid: int | None = None,
     ) -> None:
-        self.base_state_dir = data_dir or default_state_dir()
-        self.base_state_dir.mkdir(parents=True, exist_ok=True)
+        self.base_state_dir = (data_dir or default_state_dir()).expanduser().resolve(strict=False)
 
         configured_dir = (account_dir or os.environ.get("WECHAT_ACCOUNT_DIR", "")).strip()
         selected_account = (account or os.environ.get("WECHAT_ACCOUNT", "")).strip()
@@ -200,21 +211,49 @@ class WeChatReadonlyStore:
                     f"Requested WeChat account '{selected_account}' not found. "
                     f"Available local accounts: {avail or '(none discovered)'}"
                 )
+            if os.name == "nt":
+                legacy_running = bool(_get_legacy_wechat3_pids())
+                legacy_dir = (Path.home() / "Documents" / "WeChat Files").is_dir()
+                if legacy_running or legacy_dir:
+                    raise RuntimeError(
+                        "Could not locate a WeChat 4.x `xwechat_files/<wxid>/db_storage` directory "
+                        "(only legacy WeChat 3.x `WeChat.exe` / `WeChat Files` was detected). "
+                        "WeChat Readonly MCP requires WeChat 4.x, or pass `--account-dir` / `WECHAT_ACCOUNT_DIR` "
+                        "if your WeChat 4.x folder is stored at a custom path."
+                    )
+                raise RuntimeError(
+                    "Could not locate WeChat 4.x `xwechat_files/<wxid>/db_storage` directory. "
+                    "If you moved WeChat's storage folder, pass `--account-dir <path>` or set `WECHAT_ACCOUNT_DIR` "
+                    "(run `python scripts/windows_setup_keys.py --check` to inspect discovered paths)."
+                )
             raise RuntimeError("Could not locate WeChat 4.x xwechat_files account directory")
 
-        self.account_dir = acct
-        if selected_account:
-            self.state_dir = self.base_state_dir / "accounts" / _safe_account_slug(acct.name)
-            self.state_dir.mkdir(parents=True, exist_ok=True)
-        else:
-            self.state_dir = self.base_state_dir
+        self.account_dir = acct.resolve(strict=False)
+        if not is_valid_wechat_account_dir(self.account_dir):
+            raise ValueError(
+                "Resolved WeChat account directory is invalid or is a shared container root: "
+                f"{sanitize_error_message(str(self.account_dir))}"
+            )
+        self.state_dir = resolve_account_state_dir(
+            self.base_state_dir,
+            self.account_dir.name,
+            selected_account,
+            configured_dir=configured_dir,
+            account_dir=self.account_dir,
+        )
+        self.state_dir = validate_state_dir_outside_wechat(self.state_dir, self.account_dir)
+        self.base_state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
 
         self.keys_path = self.state_dir / "all_keys.json"
         self.media_keys_path = self.state_dir / "media_keys.json"
-        self.cache_dir = self.state_dir / "db_cache"
+        self.cache_dir = assert_non_redirected_subdir(self.state_dir, "db_cache")
+        self.cache_dir = validate_state_dir_outside_wechat(self.cache_dir, self.account_dir)
+        self._approved_account_root = _canonical_path_for_compare(self.account_dir)
+        self._approved_cache_root = _canonical_path_for_compare(self.cache_dir)
 
-        # Reuse default ~/.wechat-readonly-mcp/all_keys.json only for default (non-pinned) state dir
-        if not selected_account:
+        # Reuse default ~/.wechat-readonly-mcp/all_keys.json only for default (non-pinned / non-explicit-dir) mode
+        if not selected_account and not configured_dir:
             fallback_keys = default_state_dir() / "all_keys.json"
             if not self.keys_path.exists() and fallback_keys.exists():
                 self.keys_path.write_bytes(fallback_keys.read_bytes())
@@ -225,45 +264,195 @@ class WeChatReadonlyStore:
         self.attach_dir = self.msg_dir / "attach"
         self.video_dir = self.msg_dir / "video"
 
+        self._last_key_error: str = ""
+        self._last_key_source: str = ""
+        self._last_unmatched_dbs: list[str] = []
+        self._cached_keys_verified_on_disk: int = 0
+        self._disk_db_count: int = 0
+
         self.all_keys = self._load_keys()
         self.cache = FastDBCache(self.all_keys, self.db_dir, self.cache_dir)
         self.voice_engine = LocalVoiceTranscriber(self.state_dir)
         self._contacts_cache: tuple[float, dict[str, str], list[dict[str, str]]] | None = None
         self._self_username = self._infer_self_username()
 
+    def _audit_keys_against_disk(self, keys_dict: dict[str, Any]) -> dict[str, Any]:
+        """Verify every on-disk SQLCipher DB (>= PAGE_SZ) against `keys_dict` (~0.05 ms/DB)."""
+        disk_db_count = 0
+        verified_db_count = 0
+        invalid_cached_count = 0
+        unreadable_db_count = 0
+        unmatched_disk_db_count = 0
+        verified_rels: set[str] = set()
+        seen_disk_rels: set[str] = set()
+        if os.path.isdir(self.db_dir):
+            for root, _, files in os.walk(self.db_dir):
+                for name in files:
+                    if not name.endswith(".db") or name.endswith("-wal") or name.endswith("-shm"):
+                        continue
+                    fp = os.path.join(root, name)
+                    rel = os.path.relpath(fp, self.db_dir).replace("\\", "/")
+                    try:
+                        if os.path.getsize(fp) < PAGE_SZ:
+                            continue
+                        with open(fp, "rb") as f:
+                            p1 = f.read(PAGE_SZ)
+                    except OSError:
+                        disk_db_count += 1
+                        unreadable_db_count += 1
+                        seen_disk_rels.add(rel)
+                        continue
+                    if len(p1) < PAGE_SZ:
+                        continue
+                    disk_db_count += 1
+                    seen_disk_rels.add(rel)
+                    info = normalize_key_lookup(keys_dict, rel) if keys_dict else None
+                    if not info:
+                        unmatched_disk_db_count += 1
+                        continue
+                    khex = str(info.get("enc_key", "")).strip().lower()
+                    if re.fullmatch(r"[0-9a-f]{64}", khex) and verify_enc_key(
+                        bytes.fromhex(khex), p1, allow_v3_fallback=False
+                    ):
+                        verified_db_count += 1
+                        verified_rels.add(rel)
+                    else:
+                        invalid_cached_count += 1
+        missing_on_disk_count = 0
+        for k in keys_dict or {}:
+            norm = k.replace("\\", "/")
+            if norm in seen_disk_rels:
+                continue
+            db_path = Path(self.db_dir) / Path(*norm.split("/"))
+            if classify_db_path_status(db_path) == "confirmed_missing":
+                missing_on_disk_count += 1
+            else:
+                unreadable_db_count += 1
+        return {
+            "disk_db_count": disk_db_count,
+            "verified_db_count": verified_db_count,
+            "invalid_cached_count": invalid_cached_count,
+            "missing_on_disk_count": missing_on_disk_count,
+            "unreadable_db_count": unreadable_db_count,
+            "unmatched_disk_db_count": unmatched_disk_db_count,
+            "verified_rels": verified_rels,
+        }
+
+    @staticmethod
+    def _audit_is_healthy(audit: dict[str, Any]) -> bool:
+        return (
+            audit["verified_db_count"] > 0
+            and audit["invalid_cached_count"] == 0
+            and audit["missing_on_disk_count"] == 0
+            and audit["unreadable_db_count"] == 0
+        )
+
+    def _missing_db_error(self, db_name: str) -> RuntimeError:
+        parts = [f"Cannot access {db_name}."]
+        if self._last_key_error:
+            parts.append(f"Last key extraction error: {sanitize_error_message(self._last_key_error)}")
+        elif not self.all_keys:
+            parts.append("No WeChat 4.x database keys are unlocked yet.")
+        else:
+            parts.append(
+                "This database may not have been opened by WeChat yet, or keys need a refresh."
+            )
+        if os.name == "nt":
+            parts.append(
+                "Try calling `wechat_status(refresh_keys=true)` while WeChat 4.x is logged in, "
+                "or run `python scripts/windows_setup_keys.py --check` in Terminal for diagnostics."
+            )
+        elif sys.platform == "darwin":
+            parts.append("Run `sudo python3 scripts/macos_setup_keys.py` once, or call `wechat_status(refresh_keys=true)`.")
+        elif sys.platform.startswith("linux"):
+            parts.append("Run `sudo python3 scripts/linux_setup_keys.py` once, or call `wechat_status(refresh_keys=true)`.")
+        return RuntimeError(sanitize_error_message(" ".join(parts)))
+
     def _load_keys(self) -> dict[str, Any]:
         if self.keys_path.exists():
             try:
                 loaded = strip_key_metadata(json.loads(self.keys_path.read_text(encoding="utf-8")))
-                if loaded:
+                audit = self._audit_keys_against_disk(loaded)
+                self._cached_keys_verified_on_disk = audit["verified_db_count"]
+                self._disk_db_count = audit["disk_db_count"]
+                if loaded and audit["verified_db_count"] > 0 and audit["invalid_cached_count"] == 0:
+                    self._last_key_source = "cached_keys"
+                    self._last_key_error = ""
                     return loaded
             except Exception:
                 pass
-        # Auto-extract on first startup (Windows live scan, or macOS/Linux cached/PBKDF2/proc scan)
+        # Auto-extract on first startup or when cached keys became stale/unverified
         try:
             res = extract_all_db_keys(self.db_dir, self.keys_path, target_pid=self.target_pid)
-            return strip_key_metadata(res["keys"])
-        except Exception:
+            keys = strip_key_metadata(res["keys"])
+            audit = self._audit_keys_against_disk(keys)
+            self._last_key_source = str(res.get("source", ""))
+            self._last_unmatched_dbs = list(res.get("unmatched_dbs") or [])
+            self._cached_keys_verified_on_disk = audit["verified_db_count"]
+            self._disk_db_count = audit["disk_db_count"]
+            self._last_key_error = ""
+            return keys
+        except Exception as exc:
+            self._last_key_error = sanitize_error_message(str(exc))
+            audit = self._audit_keys_against_disk({})
+            self._cached_keys_verified_on_disk = 0
+            self._disk_db_count = audit["disk_db_count"]
             return {}
 
-    def refresh_keys(self) -> dict[str, Any]:
-        res = extract_all_db_keys(self.db_dir, self.keys_path, target_pid=self.target_pid)
+    def _refresh_keys_with_audit(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        try:
+            res = extract_all_db_keys(self.db_dir, self.keys_path, target_pid=self.target_pid)
+        except Exception as exc:
+            self._last_key_error = sanitize_error_message(str(exc))
+            audit = self._audit_keys_against_disk(self.all_keys)
+            self._cached_keys_verified_on_disk = audit["verified_db_count"]
+            self._disk_db_count = audit["disk_db_count"]
+            if audit["verified_db_count"] == 0:
+                self.all_keys = {}
+                self.cache.update_keys(self.all_keys)
+                self._contacts_cache = None
+            if type(exc) in (PermissionError, ValueError, FileNotFoundError):
+                raise type(exc)(self._last_key_error) from None
+            raise RuntimeError(self._last_key_error) from None
         self.all_keys = strip_key_metadata(res["keys"])
+        audit = self._audit_keys_against_disk(self.all_keys)
+        self._last_key_source = str(res.get("source", ""))
+        self._last_unmatched_dbs = list(res.get("unmatched_dbs") or [])
+        self._cached_keys_verified_on_disk = audit["verified_db_count"]
+        self._disk_db_count = audit["disk_db_count"]
+        self._last_key_error = ""
         self.cache.update_keys(self.all_keys)
         self._contacts_cache = None
-        return {
-            "ok": True,
+        info = {
+            "ok": self._audit_is_healthy(audit),
             "matched_dbs": res["matched"],
-            "total_dbs": res["total"],
+            "verified_dbs": audit["verified_db_count"],
+            "total_dbs": audit["disk_db_count"],
+            "missing_on_disk_dbs": audit["missing_on_disk_count"],
+            "unreadable_dbs": audit["unreadable_db_count"],
+            "unmatched_dbs": self._last_unmatched_dbs,
             "elapsed_sec": res["elapsed_sec"],
-            "source": res.get("source", ""),
+            "source": self._last_key_source,
         }
+        return info, audit
+
+    def refresh_keys(self) -> dict[str, Any]:
+        info, _audit = self._refresh_keys_with_audit()
+        return info
 
     def _infer_self_username(self) -> str:
         return infer_account_username(self.account_dir.name)
 
     def allowed_file_roots(self) -> list[Path]:
-        return [self.account_dir, self.cache_dir]
+        """Re-verify runtime directory boundaries on every file access to block post-init redirections."""
+        cur_acct = _canonical_path_for_compare(self.account_dir)
+        if cur_acct != self._approved_account_root:
+            raise ValueError("WeChat account directory target changed after initialization.")
+        checked_cache = assert_non_redirected_subdir(self.state_dir, "db_cache")
+        cur_cache = _canonical_path_for_compare(checked_cache)
+        if cur_cache != self._approved_cache_root:
+            raise ValueError("Private `db_cache` directory target changed after initialization.")
+        return [self._approved_account_root, self._approved_cache_root]
 
     def _msg_db_keys(self) -> list[str]:
         found = []
@@ -646,7 +835,7 @@ class WeChatReadonlyStore:
     ) -> dict[str, Any]:
         p = self.cache.get("session/session.db")
         if not p:
-            raise RuntimeError("Cannot access session.db — try calling wechat_status(refresh_keys=true)")
+            raise self._missing_db_error("session/session.db")
         names, _ = self._load_contacts()
         ql = (query or "").strip().lower()
         fetch_n = max(limit * 4, 200) if (ql or unread_only or groups_only) else limit
@@ -969,7 +1158,7 @@ class WeChatReadonlyStore:
         cid, cname = self._resolve_single_chat_id(chat)
         p = self.cache.get("contact/contact.db")
         if not p:
-            raise RuntimeError("Cannot access contact.db")
+            raise self._missing_db_error("contact/contact.db")
         names, _ = self._load_contacts()
         with closing(_ro_connect(p)) as conn:
             row = conn.execute("SELECT id FROM contact WHERE username=?", (cid,)).fetchone()
@@ -1064,7 +1253,11 @@ class WeChatReadonlyStore:
             if not resolved:
                 raise ValueError(f"File not found: {path_or_name}. Call wechat_list_files to browse received files.")
             p = resolved
-        checked = validate_allowed_path(p, self.allowed_file_roots())
+        checked = validate_allowed_path(
+            p,
+            self.allowed_file_roots(),
+            roots_precanonicalized=True,
+        )
         return read_local_file(
             checked,
             offset_chars=offset_chars,
@@ -1081,17 +1274,24 @@ class WeChatReadonlyStore:
         limit: int = 5,
     ) -> dict[str, Any]:
         """Resolve and decode WeChat .dat images, always preferring highest-resolution (_h.dat > .dat > _t.dat)."""
+        approved_roots = self.allowed_file_roots()
         targets: list[tuple[Path, list[str]]] = []
         if dat_path:
-            checked = validate_allowed_path(Path(dat_path), self.allowed_file_roots())
+            checked = validate_allowed_path(
+                Path(dat_path), approved_roots, roots_precanonicalized=True
+            )
             best, tiers = self._upgrade_to_best_dat_variant(checked)
-            targets.append((validate_allowed_path(best, self.allowed_file_roots()), tiers))
+            targets.append(
+                (validate_allowed_path(best, approved_roots, roots_precanonicalized=True), tiers)
+            )
         elif md5:
             p = self._lookup_hardlink_image(md5)
             if not p:
                 raise ValueError(f"Image MD5 not found on disk: {md5}")
             best, tiers = self._upgrade_to_best_dat_variant(p)
-            targets.append((best, tiers))
+            targets.append(
+                (validate_allowed_path(best, approved_roots, roots_precanonicalized=True), tiers)
+            )
         elif chat:
             cid, cname = self._resolve_single_chat_id(chat)
             # Find recent unique images in msg/attach/<md5(chat_id)>, preferring _h.dat > .dat > _t.dat
@@ -1134,7 +1334,10 @@ class WeChatReadonlyStore:
             ordered = sorted(groups.values(), key=lambda g: g["mtime"], reverse=True)
             for grp in ordered[: max(1, min(limit, 8))]:
                 tiers_sorted = [grp["tiers"][r] for r in sorted(grp["tiers"], reverse=True)]
-                targets.append((grp["best_path"], tiers_sorted))
+                checked_best = validate_allowed_path(
+                    grp["best_path"], approved_roots, roots_precanonicalized=True
+                )
+                targets.append((checked_best, tiers_sorted))
         else:
             raise ValueError("Provide at least one of: md5, dat_path, or chat")
 
@@ -1193,7 +1396,7 @@ class WeChatReadonlyStore:
         chat_id, chat_name = self._resolve_single_chat_id(chat)
         mdb = self.cache.get("message/media_0.db")
         if not mdb:
-            raise RuntimeError("Cannot access message/media_0.db — call wechat_status(refresh_keys=true)")
+            raise self._missing_db_error("message/media_0.db")
 
         start_ts, end_ts = parse_period_or_range(period, start_time, end_time)
         with closing(_ro_connect(mdb)) as conn:
@@ -1279,7 +1482,7 @@ class WeChatReadonlyStore:
     def get_favorites(self, *, query: str = "", limit: int = 20) -> dict[str, Any]:
         p = self.cache.get("favorite/favorite.db")
         if not p:
-            raise RuntimeError("Cannot access favorite.db")
+            raise self._missing_db_error("favorite/favorite.db")
         names, _ = self._load_contacts()
         ql = (query or "").strip()
         with closing(_ro_connect(p)) as conn:
@@ -1317,7 +1520,7 @@ class WeChatReadonlyStore:
     def get_biz_messages(self, *, query: str = "", limit: int = 20) -> dict[str, Any]:
         p = self.cache.get("message/biz_message_0.db")
         if not p:
-            raise RuntimeError("Cannot access biz_message_0.db")
+            raise self._missing_db_error("message/biz_message_0.db")
         names, _ = self._load_contacts()
         ql = (query or "").strip().lower()
         entries: list[tuple[int, dict[str, Any]]] = []
@@ -1367,7 +1570,7 @@ class WeChatReadonlyStore:
     def get_moments(self, *, author: str = "", query: str = "", limit: int = 20) -> dict[str, Any]:
         p = self.cache.get("sns/sns.db")
         if not p:
-            raise RuntimeError("Cannot access sns.db")
+            raise self._missing_db_error("sns/sns.db")
         names, _ = self._load_contacts()
         al = (author or "").strip().lower()
         ql = (query or "").strip().lower()
@@ -1498,13 +1701,22 @@ class WeChatReadonlyStore:
     def status(self, refresh_keys: bool = False) -> dict[str, Any]:
         refresh_info = None
         if refresh_keys:
-            refresh_info = self.refresh_keys()
+            refresh_info, audit = self._refresh_keys_with_audit()
+        else:
+            audit = self._audit_keys_against_disk(self.all_keys)
+        verified_rels: set[str] = audit["verified_rels"]
+        self._disk_db_count = audit["disk_db_count"]
+        self._cached_keys_verified_on_disk = audit["verified_db_count"]
         file_count = sum(len(fs) for _, _, fs in os.walk(self.file_dir)) if self.file_dir.is_dir() else 0
         asr_info = self.voice_engine.is_ready()
-        voice_db_ok = any(k.replace("\\", "/") == "message/media_0.db" for k in self.all_keys)
+        voice_db_ok = "message/media_0.db" in verified_rels
+        verified_msg_shards = sum(
+            1 for r in verified_rels if re.fullmatch(r"message/message_\d+\.db", r)
+        )
         accounts = discover_all_wechat_account_dirs()
+        is_healthy = self._audit_is_healthy(audit)
         status_out: dict[str, Any] = {
-            "ok": bool(self.all_keys),
+            "ok": is_healthy,
             "read_only": True,
             "platform": sys.platform,
             "active_account": self.account_dir.name,
@@ -1514,8 +1726,16 @@ class WeChatReadonlyStore:
             "pinned_pid": self.target_pid,
             "available_accounts_count": len(accounts),
             "running_wechat_pids": list_running_wechat_pids(),
-            "databases_unlocked": len(self.all_keys),
-            "message_shards": len(self._msg_db_keys()),
+            "databases_unlocked": audit["verified_db_count"],
+            "cached_keys_total": len(self.all_keys),
+            "disk_db_count": audit["disk_db_count"],
+            "cached_keys_verified_on_disk": audit["verified_db_count"],
+            "cached_keys_invalid": audit["invalid_cached_count"],
+            "cached_keys_missing_on_disk": audit["missing_on_disk_count"],
+            "unreadable_db_count": audit["unreadable_db_count"],
+            "unmatched_disk_db_count": audit["unmatched_disk_db_count"],
+            "key_source": self._last_key_source,
+            "message_shards": verified_msg_shards,
             "received_files_on_disk": file_count,
             "v2_image_key_cached": self.media_keys_path.exists(),
             "voice_db_unlocked": voice_db_ok,
@@ -1524,7 +1744,13 @@ class WeChatReadonlyStore:
             "cached_voice_transcripts": self.voice_engine.cached_entry_count(),
             "refresh_result": refresh_info,
         }
-        if sys.platform == "darwin":
+        if self._last_key_error:
+            status_out["last_key_error"] = self._last_key_error
+        if self._last_unmatched_dbs:
+            status_out["unmatched_dbs"] = self._last_unmatched_dbs
+        if os.name == "nt":
+            status_out["is_admin"] = _windows_is_admin()
+        elif sys.platform == "darwin":
             status_out["macos_passphrase_cached"] = load_macos_passphrase(self.state_dir) is not None
         elif sys.platform.startswith("linux"):
             status_out["linux_passphrase_cached"] = load_linux_passphrase(self.state_dir) is not None
@@ -1542,6 +1768,8 @@ class WeChatReadonlyStore:
                 )
             else:
                 status_out["hint"] = (
-                    "Keep WeChat 4.x logged in and call `wechat_status(refresh_keys=true)` to unlock local DBs."
+                    "Keep WeChat 4.x logged in and call `wechat_status(refresh_keys=true)`, "
+                    "or run `python scripts/windows_setup_keys.py --check` / `python scripts/windows_setup_keys.py` "
+                    "in Terminal to diagnose permissions/custom paths and pre-warm keys outside MCP timeouts."
                 )
         return status_out

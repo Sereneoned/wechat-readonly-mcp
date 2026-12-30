@@ -16,13 +16,13 @@ Instead of manually screenshotting, exporting files, or transcribing voice memos
 
 ---
 
-## Key Features (v1.3.0 — Windows, macOS & Linux + Multi-Account Pinning)
+## Key Features (v1.3.1 — Windows, macOS & Linux + Multi-Account Pinning)
 
 - **Cross-platform WeChat 4.x support (Windows 10/11 + macOS Apple Silicon/Intel + Linux Native/Flatpak/Snap)**:
-  - **Windows**: auto-discovers `Documents/xwechat_files/<wxid>` and runs non-interactive read-only `Config.Cipher` scanning.
+  - **Windows**: auto-discovers both default `Documents/xwechat_files/<wxid>` and custom storage folders from `%APPDATA%\Tencent\xwechat\config\*.ini`, Registry `FileSavePath`, and `WECHAT_XWECHAT_ROOT`; runs an optimized 3-phase read-only scanner (~2.5 s measured on Windows WeChat 4.2.1.57 / 24 DBs vs ~16.5 s previously: `Config.Cipher` `+0x88` -> offset-drift probe -> WeChat 4.0.x raw fallback) and ships standalone `scripts/windows_setup_keys.py` (`--check`, pre-warm, `--import-keys`) to diagnose elevation/path issues and pre-warm keys outside MCP client timeouts.
   - **macOS**: auto-discovers `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<wxid>`, provides a one-time helper (`scripts/macos_setup_keys.py`) supporting both 4.0.x Mach VM scan and 4.1.10+ LLDB `CCKeyDerivationPBKDF` passphrase capture (ARM64 & x86_64), and unlocks future reads & new `message_*.db` shards automatically via offline PBKDF2-HMAC-SHA512 **without `sudo`**.
   - **Linux**: auto-discovers `~/Documents/xwechat_files`, localized `XDG_DOCUMENTS_DIR` (e.g. `~/文档/xwechat_files`), `~/xwechat_files`, Flatpak (`~/.var/app/com.tencent.WeChat/xwechat_files`), and Snap paths; provides a 4-tier read-only pipeline (`scripts/linux_setup_keys.py`) combining cached keys, offline PBKDF2-HMAC-SHA512 derivation, read-only `/proc/<pid>/maps` + `process_vm_readv` scanning, and optional GDB/LLDB `PKCS5_PBKDF2_HMAC` capture (x86_64 & aarch64) — daily MCP queries run **100% non-root**.
-  - **Multi-account & multi-instance pinning**: When multiple WeChat accounts or multi-open instances exist on one machine, inspect them via `wechat_list_accounts` and pin the server strictly to **one** chosen account using `--account <wxid>` / `--account-dir <path>` / `--pid <pid>` (or env `WECHAT_ACCOUNT` / `WECHAT_ACCOUNT_DIR` / `WECHAT_PID`). Each pinned account receives isolated keys, decrypted DB cache, and path confinement so other accounts are never touched.
+  - **Multi-account & multi-instance pinning**: When multiple WeChat accounts or multi-open instances exist on one machine, inspect them via `wechat_list_accounts` and pin the server to **one** chosen account using `--account <wxid>` or `--account-dir <path>` (or env `WECHAT_ACCOUNT` / `WECHAT_ACCOUNT_DIR`; pair with `--pid` / `WECHAT_PID` to restrict live process scanning). Any explicitly pinned account (`--account` or `--account-dir`) receives isolated keys, decrypted DB cache, voice cache, and path confinement.
   - Interoperates seamlessly with existing `wcdb-key-tool` `all_keys.json` / passphrase exports (`--import-keys` / `--import-passphrase-file`).
 
 - **Real-time incremental SQLCipher 4 WAL sync**: Tracks `mtime` + WAL salts and incrementally patches only new WAL frames instead of re-decrypting huge `message_*.db` shards on every message.
@@ -78,7 +78,16 @@ python3 scripts/install.py --install-deps --download-asr
 
 - `--install-deps` installs Python dependencies from `requirements.txt`.
 - `--download-asr` downloads the ~160 MB offline `SenseVoiceSmall int8` model into `~/.wechat-readonly-mcp/asr_models/` (skip this flag if you don't need voice transcription).
-- **Windows**: Keep WeChat logged in, restart Antigravity, and ask naturally: *"Check my unread WeChat messages"* or *"Summarize the latest PDF received on WeChat"*.
+- **Windows (optimized 3-phase scan + standalone diagnostic helper)**:
+  1. Ensure **WeChat 4.x** (`Weixin.exe` / `xwechat_files`, not legacy 3.9 `WeChat.exe`) is running and logged in past the QR screen.
+  2. (Recommended) Verify paths/permissions and pre-warm keys once in Terminal (works with custom `D:\...` storage folders too):
+     ```powershell
+     python scripts/windows_setup_keys.py --check
+     python scripts/windows_setup_keys.py
+     ```
+     - If `--check` reports `open_error: 5` (`ERROR_ACCESS_DENIED`), WeChat was likely launched elevated (common after an update) — quit and relaunch WeChat normally, or run `scripts/windows_setup_keys.py` once from an elevated terminal.
+     - Already have `all_keys.json`? Import offline: `python scripts/windows_setup_keys.py --import-keys C:\path\to\all_keys.json`.
+  3. Restart Antigravity, and ask naturally: *"Check my unread WeChat messages"* or *"Summarize the latest PDF received on WeChat"*.
 - **macOS (one-time key setup, then 100% non-root forever)**:
   1. Ensure Xcode Command Line Tools (`xcode-select --install`) are installed and grant Terminal Full Disk Access if macOS restricts WeChat's sandbox container.
   2. Check prerequisites: `python3 scripts/macos_setup_keys.py --check`

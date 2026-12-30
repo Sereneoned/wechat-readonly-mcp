@@ -63,7 +63,7 @@ jobs:
           # Verify MCP initialize + 16 read-only tools on real Linux
           srv = ms.WeChatMCPServer()
           init = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-          assert init["result"]["serverInfo"]["version"] == "1.3.0"
+          assert init["result"]["serverInfo"]["version"] == "1.3.1"
           tools = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
           assert len(tools["result"]["tools"]) == 16
           print("LINUX_READONLY_SMOKE_OK")
@@ -99,8 +99,24 @@ jobs:
           # Verify MCP initialize + 16 read-only tools on real macOS
           srv = ms.WeChatMCPServer()
           init = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-          assert init["result"]["serverInfo"]["version"] == "1.3.0"
+          assert init["result"]["serverInfo"]["version"] == "1.3.1"
           tools = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
           assert len(tools["result"]["tools"]) == 16
           print("MACOS_READONLY_SMOKE_OK")
           PY
+
+      - name: Windows smoke - windows_setup_keys --check
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/windows_setup_keys.py --check
+
+      - name: Windows smoke - install.py --dry-run
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/install.py --dry-run
+
+      - name: Windows smoke - MCP initialize and 16 read-only tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -c "import sys; from pathlib import Path; sys.path.insert(0, str(Path('server').resolve())); import crypto_engine as ce, mcp_server as ms; env = ce.check_windows_environment(); assert env['platform'] == 'win32'; srv = ms.WeChatMCPServer(); init = srv.handle_request({'jsonrpc':'2.0','id':1,'method':'initialize','params':{}}); assert init['result']['serverInfo']['version'] == '1.3.1'; tools = srv.handle_request({'jsonrpc':'2.0','id':2,'method':'tools/list','params':{}}); assert len(tools['result']['tools']) == 16; print('WINDOWS_READONLY_SMOKE_OK')"
