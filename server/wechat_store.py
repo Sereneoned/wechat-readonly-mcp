@@ -81,8 +81,8 @@ MSG_TYPE_FILTERS = {
 
 
 def _ro_connect(db_path: str) -> sqlite3.Connection:
-    """Open decrypted cache SQLite strictly in read-only URI mode."""
-    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    """Open decrypted cache SQLite strictly in read-only URI mode (immutable avoids WAL -shm failure on macOS)."""
+    uri = Path(db_path).resolve().as_uri() + "?mode=ro&immutable=1"
     return sqlite3.connect(uri, uri=True, timeout=15.0)
 
 

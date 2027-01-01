@@ -1663,8 +1663,15 @@ def scan_macos_memory_raw_keys(
     return key_map
 
 
-def capture_macos_passphrase_lldb(timeout: int = 180) -> str:
-    """Attach LLDB to macOS WeChat on CCKeyDerivationPBKDF to capture 32-byte SQLCipher 4 passphrase (4.1.10+)."""
+def capture_macos_passphrase_lldb(
+    timeout: int = 180,
+    validator: Any = None,
+) -> str:
+    """Attach LLDB to macOS WeChat on CCKeyDerivationPBKDF to capture 32-byte SQLCipher 4 passphrase (4.1.10+).
+
+    When `validator` is provided, keeps continuing across non-DB PBKDF2 calls until a candidate
+    actually verifies against local WeChat 4.x SQLCipher databases.
+    """
     if sys.platform != "darwin":
         raise RuntimeError("LLDB passphrase capture requires macOS")
     if not shutil.which("lldb"):
@@ -1677,17 +1684,31 @@ def capture_macos_passphrase_lldb(timeout: int = 180) -> str:
     is_arm = platform.machine().lower() in ("arm64", "aarch64")
     pw_reg, len_reg = ("x1", "x2") if is_arm else ("rsi", "rdx")
 
-    script = (
-        "settings set target.preload-symbols false\n"
-        f"process attach -p {pid}\n"
-        f"breakpoint set -n CCKeyDerivationPBKDF -c '${len_reg} == 32'\n"
-        "breakpoint command add 1\n"
-        f"memory read --size 1 --count 32 --format x ${pw_reg}\n"
-        "detach\n"
-        "quit\n"
-        "DONE\n"
-        "process continue\n"
-    )
+    if validator is not None:
+        cond = f"${len_reg} == 32 && $x4 == 16 && $x6 == 256000" if is_arm else f"${len_reg} == 32"
+        script = (
+            "settings set target.preload-symbols false\n"
+            "settings set auto-confirm true\n"
+            f"process attach -p {pid}\n"
+            f"breakpoint set -n CCKeyDerivationPBKDF -c '{cond}'\n"
+            "breakpoint command add 1\n"
+            f"memory read --size 1 --count 32 --format x ${pw_reg}\n"
+            "continue\n"
+            "DONE\n"
+            "process continue\n"
+        )
+    else:
+        script = (
+            "settings set target.preload-symbols false\n"
+            f"process attach -p {pid}\n"
+            f"breakpoint set -n CCKeyDerivationPBKDF -c '${len_reg} == 32'\n"
+            "breakpoint command add 1\n"
+            f"memory read --size 1 --count 32 --format x ${pw_reg}\n"
+            "detach\n"
+            "quit\n"
+            "DONE\n"
+            "process continue\n"
+        )
     fd, sp = tempfile.mkstemp(suffix=".lldb", prefix="wxro_cap_")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(script)
@@ -1699,6 +1720,9 @@ def capture_macos_passphrase_lldb(timeout: int = 180) -> str:
         text=True,
     )
     buf = ""
+    pending_bytes: list[str] = []
+    seen_candidates: set[str] = set()
+    verified_ph: str | None = None
     deadline = time.time() + max(10, int(timeout))
     try:
         while time.time() < deadline:
@@ -1711,9 +1735,27 @@ def capture_macos_passphrase_lldb(timeout: int = 180) -> str:
                     if proc.poll() is not None:
                         break
                     continue
-                buf += line
-                if parse_lldb_passphrase(buf):
-                    break
+                if validator is not None:
+                    m = re.match(r"\s*0x[0-9a-fA-F]+:\s+((?:0x[0-9a-fA-F]{2}\s*)+)$", line)
+                    if m:
+                        pending_bytes.extend(re.findall(r"0x([0-9a-fA-F]{2})", m.group(1)))
+                        while len(pending_bytes) >= KEY_SZ:
+                            cand = "".join(pending_bytes[:KEY_SZ]).lower()
+                            pending_bytes = pending_bytes[KEY_SZ:]
+                            if cand not in seen_candidates:
+                                seen_candidates.add(cand)
+                                try:
+                                    if validator(cand):
+                                        verified_ph = cand
+                                        break
+                                except Exception:
+                                    pass
+                        if verified_ph:
+                            break
+                else:
+                    buf += line
+                    if parse_lldb_passphrase(buf):
+                        break
     finally:
         try:
             proc.terminate()
@@ -1727,6 +1769,15 @@ def capture_macos_passphrase_lldb(timeout: int = 180) -> str:
             os.unlink(sp)
         except OSError:
             pass
+
+    if validator is not None:
+        if verified_ph:
+            return verified_ph
+        raise RuntimeError(
+            f"Timed out waiting for a valid SQLCipher 4 CCKeyDerivationPBKDF passphrase "
+            f"(checked {len(seen_candidates)} candidate(s)). "
+            "Confirm you signed out & signed back in during capture."
+        )
 
     ph = parse_lldb_passphrase(buf)
     if ph:
@@ -1851,11 +1902,16 @@ def extract_macos_db_keys(
     if sys.platform == "darwin" and allow_interactive_lldb:
         if not is_root:
             raise PermissionError("LLDB capture on macOS requires sudo. Run: sudo python3 scripts/macos_setup_keys.py")
-        captured = capture_macos_passphrase_lldb(timeout=timeout)
-        save_macos_passphrase(captured, state_dir)
+        sample_salts = dict(list(salt_to_dbs.items())[:3])
+
+        def _validate_candidate(cand: str) -> bool:
+            return bool(derive_keys_from_passphrase(cand, db_files, sample_salts))
+
+        captured = capture_macos_passphrase_lldb(timeout=timeout, validator=_validate_candidate)
         key_map = derive_keys_from_passphrase(captured, db_files, salt_to_dbs)
         if not key_map:
             raise RuntimeError("Captured passphrase did not verify against any local WeChat 4.x database.")
+        save_macos_passphrase(captured, state_dir)
         verified_rels = []
         result = _write_keys_file(db_files, key_map, output_path, db_dir=db_dir, verified_rels_out=verified_rels)
         return {
