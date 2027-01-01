@@ -18,10 +18,22 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import plistlib
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+DEFAULT_DEBUG_APP_PATH = "/tmp/WeChat-lldb.app"
+RESTRICTED_ADHOC_ENTITLEMENTS = (
+    "com.apple.application-identifier",
+    "com.apple.developer.team-identifier",
+    "com.apple.security.app-sandbox",
+    "com.apple.security.application-groups",
+    "keychain-access-groups",
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SERVER_DIR = REPO_ROOT / "server"
@@ -112,21 +124,108 @@ def _cmd_check(app_path: str, state_dir: Path | None, account: str, account_dir:
     return 0
 
 
-def _cmd_resign(app_path: str) -> int:
+def _extract_adhoc_entitlements(app_path: str) -> dict:
+    """Export original entitlements from WeChat.app and sanitize them for ad-hoc LLDB signing."""
+    proc = subprocess.run(
+        ["codesign", "-d", "--entitlements", "-", "--xml", app_path],
+        capture_output=True,
+        check=False,
+    )
+    entitlements: dict = {}
+    raw = proc.stdout or b""
+    plist_start = raw.find(b"<?xml")
+    if plist_start != -1:
+        try:
+            parsed = plistlib.loads(raw[plist_start:])
+            if isinstance(parsed, dict):
+                entitlements = parsed
+        except Exception:
+            entitlements = {}
+
+    for key in RESTRICTED_ADHOC_ENTITLEMENTS:
+        entitlements.pop(key, None)
+    entitlements["com.apple.security.get-task-allow"] = True
+    return entitlements
+
+
+def _cmd_cleanup_debug_app(debug_app_path: str) -> int:
+    target = Path(debug_app_path).expanduser().resolve(strict=False)
+    if target == Path(ce.MACOS_DEFAULT_APP_PATH).resolve(strict=False):
+        print("ERROR: Refusing to delete /Applications/WeChat.app.", file=sys.stderr)
+        return 1
+    if not target.exists():
+        print(f"Debug copy not present: {target}")
+        return 0
+    shutil.rmtree(target)
+    print(f"Removed temporary debug copy: {target}")
+    return 0
+
+
+def _cmd_resign(app_path: str, debug_app_path: str = DEFAULT_DEBUG_APP_PATH, in_place: bool = False) -> int:
     if sys.platform != "darwin":
         print("ERROR: --resign can only be executed on macOS.", file=sys.stderr)
         return 1
-    if not Path(app_path).exists():
-        print(f"ERROR: WeChat app not found at {ce.sanitize_error_message(app_path)}", file=sys.stderr)
+    src = Path(app_path).expanduser().resolve(strict=False)
+    if not src.exists():
+        print(f"ERROR: WeChat app not found at {ce.sanitize_error_message(str(src))}", file=sys.stderr)
         return 1
-    if hasattr(os, "geteuid") and os.geteuid() != 0:
-        print("ERROR: Please run with sudo: `sudo python3 scripts/macos_setup_keys.py --resign`", file=sys.stderr)
-        return 1
-    cmd = ["codesign", "--force", "--deep", "--sign", "-", app_path]
-    print(f"Running: {' '.join(cmd)}")
-    subprocess.run(cmd, check=True)
-    print("\nAd-hoc re-sign complete! Please fully Quit (Cmd+Q) and reopen WeChat, then run:")
-    print("  sudo python3 scripts/macos_setup_keys.py")
+
+    if in_place:
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            print("ERROR: --in-place requires sudo.", file=sys.stderr)
+            return 1
+        target = src
+    else:
+        target = Path(debug_app_path).expanduser().resolve(strict=False)
+        if target == src:
+            print("ERROR: --debug-app-path must differ from --app-path (use --in-place to override).", file=sys.stderr)
+            return 1
+        if target.exists():
+            shutil.rmtree(target)
+        print(f"Copying {src} -> {target} (original WeChat.app will NOT be modified)...")
+        subprocess.run(["ditto", str(src), str(target)], check=True)
+
+    entitlements = _extract_adhoc_entitlements(str(src))
+    subprocess.run(["xattr", "-cr", str(target)], check=False)
+
+    with tempfile.NamedTemporaryFile(suffix=".plist", prefix="wxro_ent_", delete=False) as tf:
+        plist_path = Path(tf.name)
+        plistlib.dump(entitlements, tf)
+
+    try:
+        cmd = [
+            "codesign",
+            "--force",
+            "--sign",
+            "-",
+            "--entitlements",
+            str(plist_path),
+            str(target),
+        ]
+        print(f"Running: {' '.join(cmd)}")
+        subprocess.run(cmd, check=True)
+    finally:
+        try:
+            plist_path.unlink()
+        except OSError:
+            pass
+
+    if in_place:
+        print("\nIn-place ad-hoc re-sign complete! Quit (Cmd+Q) and reopen WeChat, then run:")
+        print("  sudo python3 scripts/macos_setup_keys.py")
+    else:
+        print(f"\nSafe debug copy ready at: {target}")
+        print("Original /Applications/WeChat.app was NOT modified.")
+        print("\nNext steps:")
+        print("  1. Quit official WeChat completely (Cmd+Q).")
+        print("  2. Launch the temporary debug copy directly in Terminal 1:")
+        print(f"       '{target}/Contents/MacOS/WeChat'")
+        print("     (Run the binary directly instead of `open` so LaunchServices does not collide with /Applications/WeChat.app.)")
+        print("  3. In Terminal 2, run one-time key capture:")
+        print("       sudo python3 scripts/macos_setup_keys.py")
+        print("  4. After capture succeeds, quit the debug copy, remove it with:")
+        print("       python3 scripts/macos_setup_keys.py --cleanup-debug-app")
+        print("     and reopen official /Applications/WeChat.app for daily use.")
     return 0
 
 
@@ -137,8 +236,10 @@ def _run_cli(args: argparse.Namespace) -> int:
 
     if args.check:
         return _cmd_check(args.app_path, extra_state, effective_account, effective_account_dir)
+    if args.cleanup_debug_app:
+        return _cmd_cleanup_debug_app(args.debug_app_path)
     if args.resign:
-        return _cmd_resign(args.app_path)
+        return _cmd_resign(args.app_path, debug_app_path=args.debug_app_path, in_place=args.in_place)
 
     acct = ce.discover_wechat_account_dir(effective_account_dir, account=effective_account)
     if not acct:
@@ -246,7 +347,10 @@ def main() -> int:
         description="macOS key setup & offline PBKDF2 derivation helper for WeChat Readonly MCP"
     )
     parser.add_argument("--check", action="store_true", help="Inspect macOS WeChat 4.x prerequisites without making changes")
-    parser.add_argument("--resign", action="store_true", help="Ad-hoc re-sign /Applications/WeChat.app (requires sudo)")
+    parser.add_argument("--resign", action="store_true", help="Create a safe ad-hoc re-signed copy of WeChat.app with preserved entitlements + get-task-allow")
+    parser.add_argument("--debug-app-path", default=DEFAULT_DEBUG_APP_PATH, help=f"Path for temporary re-signed WeChat copy (default: {DEFAULT_DEBUG_APP_PATH})")
+    parser.add_argument("--in-place", action="store_true", help="Modify --app-path directly instead of creating a temporary copy (not recommended)")
+    parser.add_argument("--cleanup-debug-app", action="store_true", help="Remove the temporary re-signed WeChat copy created by --resign")
     parser.add_argument("--app-path", default=ce.MACOS_DEFAULT_APP_PATH, help="Path to WeChat.app (default: /Applications/WeChat.app)")
     parser.add_argument("--account", default="", help="Pin setup to a specific WeChat account folder or wxid")
     parser.add_argument("--account-dir", default="", help="Override WeChat 4.x account folder (<wxid> or db_storage)")
